@@ -1,0 +1,84 @@
+# Photo Booth configuration
+# Paths are relative to the project root unless absolute.
+
+display:
+  # Touch panel is 1920x1080 (16:9) — matches UI aspect; no letterboxing needed
+  width: 1920
+  height: 1080
+  fullscreen: false   # set true on the Pi kiosk
+  fps: 30
+
+camera:
+  index: 0
+  preview_width: 1280
+  preview_height: 720
+  # Prefer MJPEG for USB webcams (fluid preview on Pi)
+  fourcc: MJPG
+  # Lock once booth distance is set (OpenCV focus units; null = leave auto)
+  autofocus: false
+  focus: null
+  # Mock camera when no device is available (development)
+  allow_mock: true
+
+capture:
+  countdown_seconds: 3
+  output_dir: output
+  save_raw: true
+  # Target print size at ~300 DPI for 4x6
+  print_width: 1800
+  print_height: 1200
+
+printer:
+  enabled: true
+  # CUPS printer name on Raspberry Pi / Linux
+  cups_name: Canon_MG5420
+  # On Windows: use the exact printer name from Settings → Printers
+  # Leave empty to auto-pick the default printer
+  windows_name: "Canon MG5400 series Printer"
+  # Always write a copy into the print queue folder (useful for dry runs)
+  queue_dir: output/print_queue
+  # If true, enqueue files but do not send to a physical printer
+  dry_run: false
+  # Admin-tunable profile (also changeable at runtime on Admin screen)
+  # paper_mode: 4x6 (party) | letter (cheap plain-paper tests)
+  paper_mode: 4x6
+  quality: high          # draft | normal | high
+  color: true
+  landscape: true
+  # Exact Windows form names from the Canon driver (EnumForms)
+  windows_form_4x6: '4"x6" 10x15cm'
+  windows_form_letter: Letter
+  # CUPS options used on Raspberry Pi / Linux
+  media:
+    PageSize: "4x6"
+    MediaType: GlossyPaper
+    StpBorderless: "True"
+    fit-to-page: "True"
+
+ui:
+  # Midnight / champagne NYE palette
+  background: "#0B1020"
+  panel: "#141C2E"
+  accent: "#D4AF37"
+  accent_dim: "#8A7330"
+  text: "#F5F0E6"
+  text_muted: "#A8A294"
+  danger: "#C45C5C"
+  button_min_size: [220, 88]
+  countdown_box: [160, 160]
+
+audio:
+  enabled: true
+  shutter_path: assets/sounds/shutter.wav
+  volume: 0.7
+
+assets:
+  frames_dir: assets/frames
+  filters: [none, bw, sepia, cool, warm, high_contrast]
+
+# Arcade / PC front-panel shutter (Raspberry Pi)
+# Physical pins 13–14 → BCM GPIO27 + GND (2-pin jumper)
+gpio:
+  enabled: true
+  shutter_pin: 27
+  bounce_time: 0.05

@@ -1,0 +1,14 @@
+opencv-python>=4.8.0
+Pillow>=10.0.0
+pygame>=2.5.0
+PyYAML>=6.0
+numpy>=1.24.0
+
+# Windows printing (GDI spooler)
+pywin32>=306; sys_platform == "win32"
+
+# Raspberry Pi / Linux printing (optional on Windows)
+# pycups>=2.0.0
+
+# Arcade shutter switch (Pi only; ignored on Windows)
+gpiozero>=2.0; sys_platform == "linux"

@@ -1,0 +1,1 @@
+"""Pygame UI helpers for the photo booth."""
