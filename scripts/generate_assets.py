@@ -68,13 +68,8 @@ def make_frame(name: str, title: str, accent: tuple[int, int, int], style: str) 
     img.save(FRAMES / f"{name}.png")
 
 
-def make_shutter_wav() -> None:
-    SOUNDS.mkdir(parents=True, exist_ok=True)
-    path = SOUNDS / "shutter.wav"
+def _write_tone(path: Path, *, duration: float, frequency: float, amplitude: float, decay: float) -> None:
     rate = 44100
-    duration = 0.12
-    frequency = 1200.0
-    amplitude = 0.45
     n = int(rate * duration)
     with wave.open(str(path), "w") as wf:
         wf.setnchannels(1)
@@ -83,27 +78,40 @@ def make_shutter_wav() -> None:
         frames = bytearray()
         for i in range(n):
             t = i / rate
-            # Short decaying click with a bit of noise-ish harmonic
-            env = math.exp(-t * 35)
+            env = math.exp(-t * decay)
             sample = env * (
                 amplitude * math.sin(2 * math.pi * frequency * t)
-                + 0.2 * amplitude * math.sin(2 * math.pi * frequency * 2.3 * t)
+                + 0.18 * amplitude * math.sin(2 * math.pi * frequency * 2.0 * t)
             )
             frames += struct.pack("<h", int(max(-1, min(1, sample)) * 32767))
         wf.writeframes(frames)
 
 
-def main() -> None:
-    # Drop any older placeholder filenames so carousel labels stay clean
-    for stale in FRAMES.glob("nye_*.png"):
-        stale.unlink()
+def make_shutter_wav() -> None:
+    SOUNDS.mkdir(parents=True, exist_ok=True)
+    _write_tone(SOUNDS / "shutter.wav", duration=0.12, frequency=1200.0, amplitude=0.45, decay=35)
 
-    make_frame("gold_border", "New Year's Eve", (212, 175, 55), "classic")
-    make_frame("corners_2027", "2027", (212, 175, 55), "corners")
-    make_frame("banner", "Happy New Year", (212, 175, 55), "banner")
+
+def make_tick_wav() -> None:
+    SOUNDS.mkdir(parents=True, exist_ok=True)
+    # Soft mid beep for countdown seconds
+    _write_tone(SOUNDS / "tick.wav", duration=0.09, frequency=880.0, amplitude=0.35, decay=28)
+
+
+def main() -> None:
+    # Only regenerate procedural placeholder frames if none of the designed ones exist
+    designed = list(FRAMES.glob("*.png")) if FRAMES.exists() else []
+    if not designed:
+        FRAMES.mkdir(parents=True, exist_ok=True)
+        make_frame("gold_border", "New Year's Eve", (212, 175, 55), "classic")
+        make_frame("corners_2027", "2027", (212, 175, 55), "corners")
+        make_frame("banner", "Happy New Year", (212, 175, 55), "banner")
+
     make_shutter_wav()
-    print(f"Wrote frames to {FRAMES}")
+    make_tick_wav()
+    print(f"Frames dir: {FRAMES}")
     print(f"Wrote shutter to {SOUNDS / 'shutter.wav'}")
+    print(f"Wrote tick to {SOUNDS / 'tick.wav'}")
 
 
 if __name__ == "__main__":

@@ -19,14 +19,23 @@ camera:
   focus: null
   # Mock camera when no device is available (development)
   allow_mock: true
+  # Flip live posing preview only (capture/print stay unmirrored)
+  mirror_preview: true
 
 capture:
   countdown_seconds: 3
   output_dir: output
+  # Rejected retakes are moved here (not shown in Recent Photos)
+  abandoned_dir: output/abandoned
   save_raw: true
   # Target print size at ~300 DPI for 4x6
   print_width: 1800
   print_height: 1200
+  # Review screen copy picker
+  default_copies: 1
+  max_copies: 5
+  # Return to live preview after idle on Setup / flyout / Review
+  idle_reset_seconds: 25
 
 printer:
   enabled: true
@@ -70,7 +79,9 @@ ui:
 audio:
   enabled: true
   shutter_path: assets/sounds/shutter.wav
+  countdown_path: assets/sounds/tick.wav
   volume: 0.7
+  countdown_volume: 0.55
 
 assets:
   frames_dir: assets/frames

@@ -30,6 +30,7 @@ class Screen(enum.Enum):
     SETUP = "setup"
     COUNTDOWN = "countdown"
     FLASH = "flash"
+    REVIEW = "review"
     ADMIN = "admin"
 
 
@@ -64,8 +65,19 @@ class PhotoBoothApp:
 
         self.countdown_end = 0.0
         self.flash_until = 0.0
+        self._countdown_last_beep: int | None = None
         self.status_msg = ""
         self.status_until = 0.0
+
+        # Post-capture review (print only after confirm)
+        self._review_path: Path | None = None
+        self._review_bgr = None
+        cap = cfg.get("capture", {})
+        self._print_copies = int(cap.get("default_copies", 1))
+        self._max_copies = int(cap.get("max_copies", 5))
+        self._idle_reset_seconds = float(cap.get("idle_reset_seconds", 25))
+        self._last_activity = time.time()
+        self._mirror_preview = bool(cfg.get("camera", {}).get("mirror_preview", True))
 
         self.surface: pygame.Surface | None = None
         self.theme: Theme | None = None
@@ -90,6 +102,11 @@ class PhotoBoothApp:
         out = resolve_path(cfg, cfg.get("capture", {}).get("output_dir", "output"))
         out.mkdir(parents=True, exist_ok=True)
         self.output_dir = out
+        abandoned = resolve_path(
+            cfg, cfg.get("capture", {}).get("abandoned_dir", "output/abandoned")
+        )
+        abandoned.mkdir(parents=True, exist_ok=True)
+        self.abandoned_dir = abandoned
 
     @property
     def selected_filter(self) -> str:
@@ -197,7 +214,44 @@ class PhotoBoothApp:
             "admin_test_print": Button(
                 pygame.Rect(0, 0, 1, 1), "Test Print", kind="primary", visible=False, font="md"
             ),
+            # Review screen
+            "review_retake": Button(
+                pygame.Rect(margin, y, bw, bh), "Retake", kind="secondary", visible=False
+            ),
+            "review_print": Button(
+                pygame.Rect(w - primary_w - margin, y, primary_w, bh),
+                "Print",
+                kind="primary",
+                visible=False,
+            ),
+            "copies_minus": Button(
+                pygame.Rect(0, 0, 1, 1), "−", kind="secondary", visible=False, font="lg"
+            ),
+            "copies_plus": Button(
+                pygame.Rect(0, 0, 1, 1), "+", kind="secondary", visible=False, font="lg"
+            ),
         }
+        self._layout_review(w, h)
+
+    def _layout_review(self, w: int, h: int) -> None:
+        assert self.theme is not None
+        bw, bh = self.theme.button_min
+        primary_w = max(bw, 280)
+        margin = 28
+        y = h - bh - margin
+        self._buttons["review_retake"].rect = pygame.Rect(margin, y, bw, bh)
+        self._buttons["review_print"].rect = pygame.Rect(w - primary_w - margin, y, primary_w, bh)
+        # Copies stepper centered between Retake and Print
+        step = 72
+        gap = 16
+        total = step * 2 + gap * 2 + 100
+        cx = w // 2
+        left = cx - total // 2
+        self._buttons["copies_minus"].rect = pygame.Rect(left, y + (bh - step) // 2, step, step)
+        self._copies_label_rect = pygame.Rect(left + step + gap, y, 100, bh)
+        self._buttons["copies_plus"].rect = pygame.Rect(
+            left + step + gap + 100 + gap, y + (bh - step) // 2, step, step
+        )
 
     def _layout_chrome(self, w: int, h: int) -> None:
         self._hamburger_rect = pygame.Rect(w - 72, 16, 56, 56)
@@ -226,6 +280,14 @@ class PhotoBoothApp:
         for key in ("setup_back", "setup_select", "filter_prev", "filter_next", "frame_prev", "frame_next"):
             self._buttons[key].visible = setup
 
+        review = mode == Screen.REVIEW
+        for key in ("review_retake", "review_print", "copies_minus", "copies_plus"):
+            self._buttons[key].visible = review
+        if review:
+            assert self.surface is not None
+            self._layout_review(*self.surface.get_size())
+            self._refresh_review_print_label()
+
         admin = mode == Screen.ADMIN
         for key in (
             "admin_back",
@@ -244,6 +306,10 @@ class PhotoBoothApp:
             self._layout_admin(*self.surface.get_size())
             self._refresh_admin_labels()
 
+    def _refresh_review_print_label(self) -> None:
+        n = self._print_copies
+        self._buttons["review_print"].label = "Print" if n == 1 else f"Print ×{n}"
+
     def _close_menu(self) -> None:
         self._menu_open = False
         self._context_path = None
@@ -258,18 +324,29 @@ class PhotoBoothApp:
     def _refresh_gallery(self) -> None:
         self._gallery_paths = list_saved_photos(self.output_dir)
 
+    def _note_activity(self) -> None:
+        self._last_activity = time.time()
+
+    def _capture_locked(self) -> bool:
+        """Ignore shutter triggers from countdown through review."""
+        return self.screen_mode in (Screen.COUNTDOWN, Screen.FLASH, Screen.REVIEW)
+
     def _handle_events(self) -> None:
         assert self.surface is not None
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self.running = False
             elif event.type == pygame.KEYDOWN:
+                self._note_activity()
                 self._on_key(event.key)
             elif event.type == pygame.MOUSEWHEEL and self._menu_open:
+                self._note_activity()
                 self._menu_scroll = max(0, self._menu_scroll - event.y * 48)
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                self._note_activity()
                 self._on_press(event.pos)
             elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                self._note_activity()
                 self._on_release(event.pos)
 
     def _on_key(self, key: int) -> None:
@@ -278,12 +355,25 @@ class PhotoBoothApp:
                 self._context_path = None
             elif self._menu_open:
                 self._close_menu()
+            elif self.screen_mode == Screen.REVIEW:
+                self._review_retake()
             elif self.screen_mode in (Screen.SETUP, Screen.ADMIN):
                 self._set_mode(Screen.PREVIEW)
             else:
                 self.running = False
-        elif key == pygame.K_SPACE and self.screen_mode == Screen.PREVIEW and not self._menu_open:
-            self._start_countdown()
+        elif key == pygame.K_SPACE:
+            if self._capture_locked() or self._menu_open:
+                return
+            if self.screen_mode == Screen.PREVIEW:
+                self._start_countdown()
+        elif key == pygame.K_RETURN and self.screen_mode == Screen.REVIEW:
+            self._review_print()
+        elif key == pygame.K_r and self.screen_mode == Screen.REVIEW:
+            self._review_retake()
+        elif key in (pygame.K_MINUS, pygame.K_KP_MINUS) and self.screen_mode == Screen.REVIEW:
+            self._change_copies(-1)
+        elif key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS) and self.screen_mode == Screen.REVIEW:
+            self._change_copies(1)
         elif key == pygame.K_s and self.screen_mode == Screen.PREVIEW and not self._menu_open:
             self._open_setup()
         elif key == pygame.K_m and self.screen_mode == Screen.PREVIEW:
@@ -376,7 +466,8 @@ class PhotoBoothApp:
         if name == "setup":
             self._open_setup()
         elif name == "capture":
-            self._start_countdown()
+            if self.screen_mode == Screen.PREVIEW and not self._menu_open and not self._capture_locked():
+                self._start_countdown()
         elif name == "setup_back":
             self._set_mode(Screen.PREVIEW)
         elif name == "setup_select":
@@ -420,6 +511,65 @@ class PhotoBoothApp:
             color = self.printer.toggle_color()
             self._refresh_admin_labels()
             self._toast("Color printing" if color else "B&W printing")
+        elif name == "review_retake":
+            self._review_retake()
+        elif name == "review_print":
+            self._review_print()
+        elif name == "copies_minus":
+            self._change_copies(-1)
+        elif name == "copies_plus":
+            self._change_copies(1)
+
+    def _change_copies(self, delta: int) -> None:
+        self._print_copies = max(1, min(self._max_copies, self._print_copies + delta))
+        self._refresh_review_print_label()
+
+    def _review_retake(self) -> None:
+        self._abandon_review_photo()
+        self._review_path = None
+        self._review_bgr = None
+        self._start_countdown()
+
+    def _abandon_review_photo(self) -> None:
+        """Move rejected review stills into abandoned/ so they leave Recent Photos."""
+        if self._review_path is None:
+            return
+        path = self._review_path
+        self.abandoned_dir.mkdir(parents=True, exist_ok=True)
+        targets = [path]
+        raw = path.with_name(path.stem + "_raw.jpg")
+        if raw.exists():
+            targets.append(raw)
+        for src in targets:
+            if not src.exists():
+                continue
+            dest = self.abandoned_dir / src.name
+            # Avoid clobbering if somehow re-abandoned with same name
+            if dest.exists():
+                dest = self.abandoned_dir / f"{src.stem}_{int(time.time())}{src.suffix}"
+            try:
+                src.replace(dest)
+            except OSError:
+                pass
+        self._thumb_cache.invalidate()
+
+    def _review_print(self) -> None:
+        if self._review_path is None or not self._review_path.exists():
+            self._toast("Photo missing")
+            self._set_mode(Screen.PREVIEW)
+            return
+        copies = self._print_copies
+        for _ in range(copies):
+            self.printer.enqueue(self._review_path)
+        if self.printer.dry_run:
+            self._toast(f"Dry-run · {copies}× {self._review_path.name}")
+        else:
+            self._toast(f"Queued {copies}× print · {self._review_path.name}")
+        self._thumb_cache.invalidate()
+        self._review_path = None
+        self._review_bgr = None
+        self._print_copies = int(self.cfg.get("capture", {}).get("default_copies", 1))
+        self._set_mode(Screen.PREVIEW)
 
     def _open_setup(self) -> None:
         self._draft_filter = self.filter_index
@@ -430,14 +580,25 @@ class PhotoBoothApp:
         """Hardware arcade switch → same path as Take Photo (preview only)."""
         if not self.shutter.consume():
             return
-        if self.screen_mode == Screen.PREVIEW and not self._menu_open:
-            self._start_countdown()
+        # Always consume presses during lockout so they don't stack
+        if self._capture_locked() or self._menu_open or self.screen_mode != Screen.PREVIEW:
+            return
+        self._note_activity()
+        self._start_countdown()
 
     def _start_countdown(self) -> None:
+        # Block re-entry while already counting/flashing; Retake from REVIEW is allowed
+        if self.screen_mode in (Screen.COUNTDOWN, Screen.FLASH):
+            return
         self._close_menu()
+        self._note_activity()
         seconds = int(self.cfg.get("capture", {}).get("countdown_seconds", 3))
         self.countdown_end = time.time() + seconds
+        self._countdown_last_beep = None
         self._set_mode(Screen.COUNTDOWN)
+        # Immediate tick for the starting number
+        self.audio.play_countdown_tick(seconds)
+        self._countdown_last_beep = seconds
 
     def _reprint(self, path: Path) -> None:
         if not path.exists():
@@ -527,12 +688,19 @@ class PhotoBoothApp:
 
     def _update(self) -> None:
         now = time.time()
-        if self.screen_mode == Screen.COUNTDOWN and now >= self.countdown_end:
-            self._take_photo()
-            self.flash_until = now + 0.18
-            self._set_mode(Screen.FLASH)
+        if self.screen_mode == Screen.COUNTDOWN:
+            remaining = max(0, int(self.countdown_end - now + 0.999))
+            if remaining >= 1 and remaining != self._countdown_last_beep:
+                self.audio.play_countdown_tick(remaining)
+                self._countdown_last_beep = remaining
+            if now >= self.countdown_end:
+                self._take_photo()
+                self.flash_until = now + 0.18
+                self._set_mode(Screen.FLASH)
         elif self.screen_mode == Screen.FLASH and now >= self.flash_until:
-            self._set_mode(Screen.PREVIEW)
+            self._set_mode(Screen.REVIEW)
+
+        self._maybe_idle_reset(now)
 
         # Cancel gear long-press if finger slides off
         if self._gear_press_at is not None and self._pressed == "gear":
@@ -540,8 +708,35 @@ class PhotoBoothApp:
                 self._gear_press_at = None
                 self._pressed = None
 
+    def _maybe_idle_reset(self, now: float) -> None:
+        """Kick abandoned Setup / flyout / Review back to clean preview."""
+        if self.screen_mode in (Screen.COUNTDOWN, Screen.FLASH, Screen.ADMIN):
+            return
+        if now - self._last_activity < self._idle_reset_seconds:
+            return
+
+        reset = False
+        if self._menu_open:
+            self._close_menu()
+            reset = True
+        if self.screen_mode == Screen.SETUP:
+            self._set_mode(Screen.PREVIEW)
+            reset = True
+        elif self.screen_mode == Screen.REVIEW:
+            self._abandon_review_photo()
+            self._review_path = None
+            self._review_bgr = None
+            self._print_copies = int(self.cfg.get("capture", {}).get("default_copies", 1))
+            self._set_mode(Screen.PREVIEW)
+            reset = True
+
+        if reset:
+            self._last_activity = now
+            self._toast("Session reset")
+
     def _take_photo(self) -> None:
         self.audio.play_shutter()
+        # Capture unmirrored so text/frames print correctly
         raw = self.camera.capture_still()
         filtered = apply_filter(raw, self.selected_filter)
 
@@ -559,14 +754,10 @@ class PhotoBoothApp:
             raw_path = self.output_dir / f"booth_{stamp}_raw.jpg"
             cv2.imwrite(str(raw_path), raw, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
 
-        queued = self.printer.enqueue(final_path)
-        pending = self.printer.pending
-        msg = f"Saved · queued for print ({queued.name})"
-        if self.printer.dry_run:
-            msg = f"Saved · dry-run queue ({queued.name})"
-        if pending:
-            msg += f" · {pending} pending"
-        self._toast(msg)
+        # Hold for review — do not print until guest confirms
+        self._review_path = final_path
+        self._review_bgr = final
+        self._print_copies = int(cap.get("default_copies", 1))
         self._thumb_cache.invalidate()
 
     @staticmethod
@@ -587,8 +778,16 @@ class PhotoBoothApp:
         self.status_msg = message
         self.status_until = time.time() + seconds
 
-    def _preview_frame(self, filter_name: str | None = None, frame_idx: int | None = None):
+    def _preview_frame(
+        self,
+        filter_name: str | None = None,
+        frame_idx: int | None = None,
+        *,
+        mirror: bool | None = None,
+    ):
         frame = self.camera.read()
+        if mirror if mirror is not None else self._mirror_preview:
+            frame = cv2.flip(frame, 1)
         fname = filter_name if filter_name is not None else self.selected_filter
         fidx = self.frame_index if frame_idx is None else frame_idx
         filtered = apply_filter(frame, fname)
@@ -627,6 +826,8 @@ class PhotoBoothApp:
 
         if self.screen_mode == Screen.SETUP:
             self._draw_setup()
+        elif self.screen_mode == Screen.REVIEW:
+            self._draw_review()
         elif self.screen_mode == Screen.ADMIN:
             self._draw_admin()
         else:
@@ -816,6 +1017,53 @@ class PhotoBoothApp:
             color=theme.text_muted,
             center=True,
         )
+
+    def _draw_review(self) -> None:
+        assert self.surface is not None and self.theme is not None
+        theme = self.theme
+        w, h = self.surface.get_size()
+        self.surface.fill(theme.background)
+
+        draw_label(
+            self.surface,
+            "Look good?",
+            (w // 2, 16),
+            theme,
+            font=theme.font_lg,
+            color=theme.accent,
+            midtop=True,
+        )
+
+        # Photo in the open middle band above the action row
+        btn_top = self._buttons["review_retake"].rect.top
+        photo_area = pygame.Rect(40, 70, w - 80, max(160, btn_top - 90))
+        draw_panel_alpha(self.surface, photo_area, theme, alpha=90)
+        if self._review_bgr is not None:
+            self._blit_camera(self._review_bgr, photo_area.inflate(-16, -16), fit="contain")
+
+        # Copies label between − / +
+        copies_box = getattr(self, "_copies_label_rect", pygame.Rect(w // 2 - 50, btn_top, 100, 88))
+        draw_label(
+            self.surface,
+            "Copies",
+            (copies_box.centerx, copies_box.top - 4),
+            theme,
+            font=theme.font_xs,
+            color=theme.text_muted,
+            midtop=True,
+        )
+        draw_label(
+            self.surface,
+            str(self._print_copies),
+            copies_box.center,
+            theme,
+            font=theme.font_lg,
+            color=theme.accent,
+            center=True,
+        )
+
+        for name in ("review_retake", "copies_minus", "copies_plus", "review_print"):
+            self._buttons[name].draw(self.surface, theme, pressed=self._pressed == name)
 
     def _draw_preview(self) -> None:
         assert self.surface is not None and self.theme is not None
@@ -1081,6 +1329,8 @@ class PhotoBoothApp:
             color=theme.text_muted,
         )
         preview = self.camera.read()
+        if self._mirror_preview:
+            preview = cv2.flip(preview, 1)
         self._blit_camera(
             preview,
             pygame.Rect(
