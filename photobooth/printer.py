@@ -42,9 +42,11 @@ class PrintQueue:
         # Exact Windows form name from the Canon driver (see EnumForms)
         self.windows_form_4x6 = str(pcfg.get("windows_form_4x6", '4"x6" 10x15cm'))
         self.windows_form_letter = str(pcfg.get("windows_form_letter", "Letter"))
-        # Keep artwork inside the MG5420 imageable area (left margin is largest in landscape)
-        self.safe_margin_in = float(pcfg.get("safe_margin_in", 0.28))
+        # Fallback uniform margin (letter / unknown). 4x6 uses asymmetric MG5420 margins.
+        self.safe_margin_in = float(pcfg.get("safe_margin_in", 0.25))
         self.print_dpi = int(pcfg.get("print_dpi", 300))
+        # Extra pad beyond PPD HWMargins so fit-to-page clip cannot reach artwork
+        self.margin_pad_in = float(pcfg.get("margin_pad_in", 0.08))
 
         queue_dir = pcfg.get("queue_dir", "output/print_queue")
         self.queue_dir = root / queue_dir if not Path(queue_dir).is_absolute() else Path(queue_dir)
@@ -169,39 +171,62 @@ class PrintQueue:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def _page_inches(self) -> tuple[float, float]:
-        """Physical page width × height in inches for the current profile."""
-        if self.paper_mode == "4x6":
-            return (6.0, 4.0) if self.landscape else (4.0, 6.0)
-        return (11.0, 8.5) if self.landscape else (8.5, 11.0)
-
     def _prepare_cups_page(self, image_path: Path) -> Path:
         """
-        Build a page-sized JPEG with the photo letterboxed inside safe margins.
+        Build a page-sized JPEG matched to the PPD PageSize orientation.
 
-        CUPS/Canon scale full-bleed images to the paper box, then the print head
-        only marks the imageable region — so left/top/bottom artwork gets clipped
-        (left worst after landscape, matching the MG5420 HWMargins).
+        MG5420 4X6 is defined portrait (4x6). We rotate the landscape booth
+        photo into that portrait page and print *without* CUPS landscape, so
+        the driver does not apply a second rotation. Margins follow the PPD
+        HWMargins (bottom is largest) — after you view the print landscape,
+        that larger margin lands on the left (where clipping was worst).
         """
         from PIL import Image
 
         dpi = max(72, self.print_dpi)
-        page_w_in, page_h_in = self._page_inches()
+        pad = max(0.0, self.margin_pad_in)
+        photo = Image.open(image_path).convert("RGB")
+
+        if self.paper_mode == "4x6":
+            # Native Canon/Gutenprint PageSize box (inches)
+            page_w_in, page_h_in = 4.0, 6.0
+            # HWMargins from MG5400 PPD: left bottom right top (points → inches)
+            ml = 9.64 / 72.0 + pad
+            mb = 14.17 / 72.0 + pad + 0.06  # view-left; was still clipping
+            mr = 9.64 / 72.0 + pad
+            mt = 8.50 / 72.0 + pad
+            # Landscape photo → portrait page; CCW puts photo-left on page-bottom
+            if photo.width >= photo.height:
+                photo = photo.rotate(90, expand=True)
+            use_cups_landscape = False
+        elif self.landscape:
+            page_w_in, page_h_in = (11.0, 8.5) if self.paper_mode == "letter" else (6.0, 4.0)
+            ml = mr = mt = mb = self.safe_margin_in
+            use_cups_landscape = True
+        else:
+            page_w_in, page_h_in = (8.5, 11.0) if self.paper_mode == "letter" else (4.0, 6.0)
+            ml = mr = mt = mb = self.safe_margin_in
+            use_cups_landscape = False
+
+        self._cups_page_landscape = use_cups_landscape
+
         page_w = max(1, int(round(page_w_in * dpi)))
         page_h = max(1, int(round(page_h_in * dpi)))
-        inset = max(0, int(round(self.safe_margin_in * dpi)))
-        box_w = max(1, page_w - 2 * inset)
-        box_h = max(1, page_h - 2 * inset)
+        left = int(round(ml * dpi))
+        right = int(round(mr * dpi))
+        top = int(round(mt * dpi))
+        bottom = int(round(mb * dpi))
+        box_w = max(1, page_w - left - right)
+        box_h = max(1, page_h - top - bottom)
 
-        photo = Image.open(image_path).convert("RGB")
         scale = min(box_w / photo.width, box_h / photo.height)
         new_w = max(1, int(round(photo.width * scale)))
         new_h = max(1, int(round(photo.height * scale)))
         resized = photo.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
         canvas = Image.new("RGB", (page_w, page_h), (255, 255, 255))
-        x0 = inset + (box_w - new_w) // 2
-        y0 = inset + (box_h - new_h) // 2
+        x0 = left + (box_w - new_w) // 2
+        y0 = top + (box_h - new_h) // 2
         canvas.paste(resized, (x0, y0))
 
         out = self.queue_dir / f"_cups_page_{image_path.stem}.jpg"
@@ -452,12 +477,13 @@ class PrintQueue:
             options["fit-to-page"] = "true"
             options["print-scaling"] = "fit"
             options["ppi"] = str(self.print_dpi)
-            if self.landscape:
+            # 4x6 page image is already in native portrait PageSize orientation.
+            if getattr(self, "_cups_page_landscape", self.landscape):
                 options["landscape"] = "true"
-                options["orientation-requested"] = "4"  # landscape
+                options["orientation-requested"] = "4"
             else:
                 options.pop("landscape", None)
-                options["orientation-requested"] = "3"  # portrait
+                options["orientation-requested"] = "3"
 
             return options
         finally:
