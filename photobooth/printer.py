@@ -42,6 +42,9 @@ class PrintQueue:
         # Exact Windows form name from the Canon driver (see EnumForms)
         self.windows_form_4x6 = str(pcfg.get("windows_form_4x6", '4"x6" 10x15cm'))
         self.windows_form_letter = str(pcfg.get("windows_form_letter", "Letter"))
+        # Keep artwork inside the MG5420 imageable area (left margin is largest in landscape)
+        self.safe_margin_in = float(pcfg.get("safe_margin_in", 0.28))
+        self.print_dpi = int(pcfg.get("print_dpi", 300))
 
         queue_dir = pcfg.get("queue_dir", "output/print_queue")
         self.queue_dir = root / queue_dir if not Path(queue_dir).is_absolute() else Path(queue_dir)
@@ -153,8 +156,57 @@ class PrintQueue:
             raise RuntimeError(
                 f"CUPS printer '{self.cups_name}' not found. Available: {available}"
             )
+        # Pre-layout onto the physical page with safe margins so the driver
+        # cannot clip frame artwork (MG5420 imageable area is asymmetric).
+        print_path = self._prepare_cups_page(image_path)
         options = self._build_cups_options(conn, self.cups_name)
-        conn.printFile(self.cups_name, str(image_path), "PhotoBooth", options)
+        try:
+            conn.printFile(self.cups_name, str(print_path), "PhotoBooth", options)
+        finally:
+            if print_path != image_path:
+                try:
+                    print_path.unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _page_inches(self) -> tuple[float, float]:
+        """Physical page width × height in inches for the current profile."""
+        if self.paper_mode == "4x6":
+            return (6.0, 4.0) if self.landscape else (4.0, 6.0)
+        return (11.0, 8.5) if self.landscape else (8.5, 11.0)
+
+    def _prepare_cups_page(self, image_path: Path) -> Path:
+        """
+        Build a page-sized JPEG with the photo letterboxed inside safe margins.
+
+        CUPS/Canon scale full-bleed images to the paper box, then the print head
+        only marks the imageable region — so left/top/bottom artwork gets clipped
+        (left worst after landscape, matching the MG5420 HWMargins).
+        """
+        from PIL import Image
+
+        dpi = max(72, self.print_dpi)
+        page_w_in, page_h_in = self._page_inches()
+        page_w = max(1, int(round(page_w_in * dpi)))
+        page_h = max(1, int(round(page_h_in * dpi)))
+        inset = max(0, int(round(self.safe_margin_in * dpi)))
+        box_w = max(1, page_w - 2 * inset)
+        box_h = max(1, page_h - 2 * inset)
+
+        photo = Image.open(image_path).convert("RGB")
+        scale = min(box_w / photo.width, box_h / photo.height)
+        new_w = max(1, int(round(photo.width * scale)))
+        new_h = max(1, int(round(photo.height * scale)))
+        resized = photo.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+        canvas = Image.new("RGB", (page_w, page_h), (255, 255, 255))
+        x0 = inset + (box_w - new_w) // 2
+        y0 = inset + (box_h - new_h) // 2
+        canvas.paste(resized, (x0, y0))
+
+        out = self.queue_dir / f"_cups_page_{image_path.stem}.jpg"
+        canvas.save(out, format="JPEG", quality=98, dpi=(dpi, dpi), optimize=True)
+        return out
 
     def _load_cups_ppd(self, conn, printer_name: str):  # noqa: ANN001
         """
@@ -394,11 +446,12 @@ class PrintQueue:
                 # Prefer the smallest extension value
                 options["CNExtension"] = sorted(ext_choices, key=lambda c: (len(c), c))[0]
 
-            # Fit entire image on the page (never "fill", which crops).
+            # Page JPEG already includes safe white margins. fit-to-page is OK:
+            # any driver clip into non-imageable area eats margin, not artwork.
+            # Never use print-scaling=fill (crops).
             options["fit-to-page"] = "true"
             options["print-scaling"] = "fit"
-            # Our JPEG is tagged 300 DPI and is exactly 6x4" at that density.
-            options["ppi"] = "300"
+            options["ppi"] = str(self.print_dpi)
             if self.landscape:
                 options["landscape"] = "true"
                 options["orientation-requested"] = "4"  # landscape

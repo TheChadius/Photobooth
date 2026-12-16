@@ -57,10 +57,13 @@ printer:
   # Exact Windows form names from the Canon driver (EnumForms)
   windows_form_4x6: '4"x6" 10x15cm'
   windows_form_letter: Letter
+  # Keep frame art inside the printer's imageable area (inches). MG5420 left
+  # margin is the largest once the page is landscape — 0.28" clears it.
+  safe_margin_in: 0.28
+  print_dpi: 300
   # Extra CUPS/IPP options merged into each job (Pi).
-  # PageSize / quality / color are chosen at runtime from the PPD so names match Gutenprint.
-  media:
-    fit-to-page: "true"
+  # PageSize / quality / color are chosen at runtime from the PPD.
+  media: {}
 
 ui:
   # Midnight / champagne NYE palette

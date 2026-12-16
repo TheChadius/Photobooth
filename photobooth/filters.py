@@ -45,11 +45,14 @@ def _warm(frame: np.ndarray) -> np.ndarray:
 
 
 def _high_contrast(frame: np.ndarray) -> np.ndarray:
+    # Mild CLAHE — stronger settings amplify sensor noise that inkjet dithering
+    # makes worse on photo paper than on screen.
     lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
     l, a, b = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    clahe = cv2.createCLAHE(clipLimit=1.4, tileGridSize=(8, 8))
     l2 = clahe.apply(l)
-    return cv2.cvtColor(cv2.merge([l2, a, b]), cv2.COLOR_LAB2BGR)
+    out = cv2.cvtColor(cv2.merge([l2, a, b]), cv2.COLOR_LAB2BGR)
+    return cv2.GaussianBlur(out, (3, 3), 0)
 
 
 FILTERS: dict[str, FilterFn] = {
