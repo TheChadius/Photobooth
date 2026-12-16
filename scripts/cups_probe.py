@@ -81,7 +81,8 @@ def main() -> None:
 
     print(
         "\nNote: On the MG5420, PageSize=4X6 feeds the upper cassette; "
-        "Letter/A4 feeds the lower cassette."
+        "Letter/A4 feeds the lower cassette. Prefer bordered 4X6 (not 4X6.bl) "
+        "so frame artwork is not clipped by borderless overspray."
     )
 
 

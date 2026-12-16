@@ -229,12 +229,15 @@ class PrintQueue:
                         return name
             return choices[0]
 
-        # Prefer true 4x6 / 10x15cm photo sizes; favor borderless for party cards
+        # Prefer true 4x6 / 10x15cm photo sizes.
+        # Prefer *bordered* 4X6 — borderless (.bl) oversprays and clips frame artwork.
         scored: list[tuple[int, str]] = []
         for name, low in lower.items():
             score = 0
-            if low in ("4x6", "4x6.bl"):
-                score += 60
+            if low == "4x6":
+                score += 70
+            elif low == "4x6.bl":
+                score += 40
             if any(tok in low for tok in ("4x6", "w4h6", "4inx6in", '4"x6"')):
                 score += 50
             if "101.6" in low and "152.4" in low:
@@ -246,7 +249,7 @@ class PrintQueue:
             if "photo" in low and ("4" in low or "6" in low):
                 score += 15
             if low.endswith(".bl") or "borderless" in low or "fullbleed" in low:
-                score += 10
+                score -= 25
             if "letter" in low or "a4" in low:
                 score -= 40
             if score > 0:
@@ -377,15 +380,25 @@ class PrintQueue:
             if media_type:
                 options["MediaType"] = media_type
 
-            # Borderless (Gutenprint) when available
+            # Keep bordered: disable Gutenprint borderless if the PPD exposes it
             border_choices = self._cups_option_choices(ppd, "StpBorderless")
-            if border_choices and self.paper_mode == "4x6":
+            if border_choices:
                 for cand in border_choices:
-                    if cand.lower() in ("true", "yes", "on", "borderless"):
+                    if cand.lower() in ("false", "no", "off", "none"):
                         options["StpBorderless"] = cand
                         break
 
+            # Minimize Canon borderless extension if a .bl size is ever selected
+            ext_choices = self._cups_option_choices(ppd, "CNExtension")
+            if ext_choices and str(page_size).lower().endswith(".bl"):
+                # Prefer the smallest extension value
+                options["CNExtension"] = sorted(ext_choices, key=lambda c: (len(c), c))[0]
+
+            # Fit entire image on the page (never "fill", which crops).
             options["fit-to-page"] = "true"
+            options["print-scaling"] = "fit"
+            # Our JPEG is tagged 300 DPI and is exactly 6x4" at that density.
+            options["ppi"] = "300"
             if self.landscape:
                 options["landscape"] = "true"
                 options["orientation-requested"] = "4"  # landscape

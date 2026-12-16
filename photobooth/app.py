@@ -12,6 +12,7 @@ from typing import Any
 
 import cv2
 import pygame
+from PIL import Image
 
 from photobooth.audio import Audio
 from photobooth.camera import Camera
@@ -748,11 +749,24 @@ class PhotoBoothApp:
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         final_path = self.output_dir / f"booth_{stamp}.jpg"
-        cv2.imwrite(str(final_path), final, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        # Tag 300 DPI so CUPS treats 1800x1200 as exactly 6x4" (not 72 DPI screen size).
+        Image.fromarray(cv2.cvtColor(final, cv2.COLOR_BGR2RGB)).save(
+            final_path,
+            format="JPEG",
+            quality=95,
+            dpi=(300, 300),
+            optimize=True,
+        )
 
         if cap.get("save_raw", True):
             raw_path = self.output_dir / f"booth_{stamp}_raw.jpg"
-            cv2.imwrite(str(raw_path), raw, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            Image.fromarray(cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)).save(
+                raw_path,
+                format="JPEG",
+                quality=95,
+                dpi=(300, 300),
+                optimize=True,
+            )
 
         # Hold for review — do not print until guest confirms
         self._review_path = final_path

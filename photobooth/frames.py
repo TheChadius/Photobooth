@@ -52,6 +52,17 @@ def none_frame() -> FrameOverlay:
     return FrameOverlay(key="none", label="No Frame", path=Path(""), rgba=rgba)
 
 
+def _resize_bgr(bgr: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Resize BGR image; AREA when shrinking, LANCZOS4 when enlarging."""
+    w, h = size
+    src_h, src_w = bgr.shape[:2]
+    if (src_w, src_h) == (w, h):
+        return bgr
+    shrinking = src_w >= w and src_h >= h
+    interp = cv2.INTER_AREA if shrinking else cv2.INTER_LANCZOS4
+    return cv2.resize(bgr, (w, h), interpolation=interp)
+
+
 def composite_bgr(
     bgr: np.ndarray,
     overlay: FrameOverlay | None,
@@ -59,8 +70,7 @@ def composite_bgr(
 ) -> np.ndarray:
     """Apply an RGBA overlay onto a BGR image. Optionally resize to out_size (w, h)."""
     if out_size is not None:
-        w, h = out_size
-        bgr = cv2.resize(bgr, (w, h), interpolation=cv2.INTER_AREA)
+        bgr = _resize_bgr(bgr, out_size)
 
     if overlay is None or overlay.key == "none":
         return bgr
