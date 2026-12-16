@@ -29,16 +29,60 @@ def main() -> None:
     if pq.cups_name not in printers:
         raise SystemExit(f"Printer '{pq.cups_name}' not found.")
 
-    for opt in ("PageSize", "StpQuality", "Quality", "MediaType", "ColorModel", "StpBorderless"):
-        choices = pq._cups_ppd_choices(conn, pq.cups_name, opt)
-        print(f"\n{opt} ({len(choices)}):")
-        for c in choices:
-            print(f"  - {c}")
+    info = printers[pq.cups_name]
+    print("make-and-model:", info.get("printer-make-and-model", "?"))
+    print("device-uri:", info.get("device-uri", "?"))
+
+    ppd, ppd_path, err = pq._load_cups_ppd(conn, pq.cups_name)
+    if err:
+        print("PPD load error:", err)
+    elif ppd is None:
+        print("PPD load error: (unknown)")
+    else:
+        try:
+            nick = ppd.findAttr("NickName")
+            print("PPD NickName:", nick.value if nick else "(none)")
+        except Exception as exc:  # noqa: BLE001
+            print("PPD NickName error:", exc)
+
+        keywords = pq._list_cups_option_keywords(ppd)
+        print(f"PPD options found: {len(keywords)}")
+        if keywords:
+            print("  " + ", ".join(keywords[:40]) + (" ..." if len(keywords) > 40 else ""))
+
+        for opt in (
+            "PageSize",
+            "MediaType",
+            "CNQuality",
+            "StpQuality",
+            "Quality",
+            "ColorModel",
+            "InputSlot",
+            "StpBorderless",
+            "CNGrayscale",
+        ):
+            choices = pq._cups_option_choices(ppd, opt)
+            print(f"\n{opt} ({len(choices)}):")
+            for c in choices[:30]:
+                print(f"  - {c}")
+            if len(choices) > 30:
+                print(f"  ... +{len(choices) - 30} more")
+
+    if ppd_path:
+        try:
+            Path(ppd_path).unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
 
     built = pq._build_cups_options(conn, pq.cups_name)
     print("\nOptions that PhotoBooth will send:")
     for k, v in sorted(built.items()):
         print(f"  {k}={v}")
+
+    print(
+        "\nNote: On the MG5420, PageSize=4X6 feeds the upper cassette; "
+        "Letter/A4 feeds the lower cassette."
+    )
 
 
 if __name__ == "__main__":
