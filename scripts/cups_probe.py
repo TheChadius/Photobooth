@@ -74,10 +74,17 @@ def main() -> None:
         except Exception:  # noqa: BLE001
             pass
 
+    # Mirror the real print path so orientation/margins match production jobs
+    pq._cups_page_landscape = False if pq.paper_mode == "4x6" else pq.landscape
     built = pq._build_cups_options(conn, pq.cups_name)
     print("\nOptions that PhotoBooth will send:")
     for k, v in sorted(built.items()):
         print(f"  {k}={v}")
+
+    print("\nQuality/media check (grainy prints usually mean these are wrong):")
+    print(f"  CNQuality={built.get('CNQuality', '(missing)')}  (want 1 for High)")
+    print(f"  MediaType={built.get('MediaType', '(missing)')}  (want glossypaper/otherphoto, NOT plain)")
+    print(f"  Resolution={built.get('Resolution', '(missing)')}")
 
     print(
         "\nNote: On the MG5420, PageSize=4X6 feeds the upper cassette; "

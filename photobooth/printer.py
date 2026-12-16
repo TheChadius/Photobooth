@@ -229,8 +229,9 @@ class PrintQueue:
         y0 = top + (box_h - new_h) // 2
         canvas.paste(resized, (x0, y0))
 
-        out = self.queue_dir / f"_cups_page_{image_path.stem}.jpg"
-        canvas.save(out, format="JPEG", quality=98, dpi=(dpi, dpi), optimize=True)
+        # PNG avoids JPEG blocking on flat frame fills (shows up as grain on ink).
+        out = self.queue_dir / f"_cups_page_{image_path.stem}.png"
+        canvas.save(out, format="PNG", dpi=(dpi, dpi), optimize=True)
         return out
 
     def _load_cups_ppd(self, conn, printer_name: str):  # noqa: ANN001
@@ -341,18 +342,17 @@ class PrintQueue:
         return choices[0]
 
     def _pick_cups_quality(self, choices: list[str], option_name: str) -> str | None:
+        # Canon IJ CNQuality: 1=High … 4=Fast (queue default is often 3)
+        canon_fallback = {"high": "1", "normal": "2", "draft": "4"}[self.quality]
         if not choices:
-            return None
+            return canon_fallback if option_name == "CNQuality" else None
         lower = {c: c.lower() for c in choices}
 
-        # Canon IJ CNQuality: 1=High … 4=Fast
         if option_name == "CNQuality":
-            mapping = {"high": "1", "normal": "2", "draft": "4"}
-            want = mapping[self.quality]
-            if want in lower.values() or want in choices:
-                for name in choices:
-                    if name == want:
-                        return name
+            want = canon_fallback
+            for name in choices:
+                if name == want:
+                    return name
             return choices[0] if self.quality == "high" else choices[-1]
 
         prefer = {
@@ -365,33 +365,36 @@ class PrintQueue:
                 if token == low or token in low:
                     return name
         if self.quality == "draft":
-            return choices[-1] if option_name == "CNQuality" else choices[0]
+            return choices[0]
         if self.quality == "high":
-            return choices[0] if option_name == "CNQuality" else choices[-1]
+            return choices[-1]
         return choices[len(choices) // 2]
 
     def _pick_media_type(self, choices: list[str]) -> str | None:
-        if not choices:
-            return None
+        # Queue default is plain — that forces coarse dither even on glossy 4x6.
         if self.paper_mode == "letter":
+            if not choices:
+                return "plain"
             for cand in choices:
                 if "plain" in cand.lower():
                     return cand
-            return None
+            return "plain"
 
-        # Photo paper for 4x6 — Canon IJ names first, then generic
         prefer = (
             "glossypaper",
             "glossygold",
-            "semigloss",
             "otherphoto",
+            "semigloss",
             "proplatinum",
             "luster",
+            "photopaper",
             "matte",
             "Photo",
             "Glossy",
             "Inkjet",
         )
+        if not choices:
+            return "glossypaper"
         lower_map = {c.lower(): c for c in choices}
         for token in prefer:
             if token.lower() in lower_map:
@@ -400,7 +403,7 @@ class PrintQueue:
             low = cand.lower()
             if "gloss" in low or "photo" in low:
                 return cand
-        return None
+        return "glossypaper"
 
     def _build_cups_options(self, conn, printer_name: str) -> dict[str, str]:  # noqa: ANN001
         """
@@ -418,18 +421,46 @@ class PrintQueue:
             options["PageSize"] = page_size
             options["media"] = page_size
 
-            # Quality: Canon IJ CNQuality, then Gutenprint StpQuality, then Quality
-            picked_q = None
-            q_name = None
+            # Quality: Canon ignores IPP print-quality unless CNQuality is set.
+            # Queue default is CNQuality=3; Fast=4 looks like "draft grain."
+            q_set = False
             for candidate in ("CNQuality", "StpQuality", "Quality"):
                 q_choices = self._cups_option_choices(ppd, candidate)
                 picked_q = self._pick_cups_quality(q_choices, candidate)
                 if picked_q:
-                    q_name = candidate
-                    break
-            if picked_q and q_name:
-                options[q_name] = picked_q
+                    options[candidate] = picked_q
+                    q_set = True
+                    # Prefer Canon IJ knob when present; still set others if found
+                    if candidate == "CNQuality":
+                        break
+            if not q_set:
+                options["CNQuality"] = {"high": "1", "normal": "2", "draft": "4"}[self.quality]
             options["print-quality"] = {"draft": "3", "normal": "4", "high": "5"}[self.quality]
+            options["cupsPrintQuality"] = {
+                "draft": "Draft",
+                "normal": "Normal",
+                "high": "High",
+            }[self.quality]
+
+            # Resolution (Canon IJ often only exposes 600dpi)
+            res_choices = self._cups_option_choices(ppd, "Resolution")
+            if res_choices:
+                # Prefer highest dpi-looking choice for high quality
+                def _dpi_score(name: str) -> int:
+                    digits = "".join(ch if ch.isdigit() else " " for ch in name)
+                    nums = [int(x) for x in digits.split() if x.isdigit()]
+                    return max(nums) if nums else 0
+
+                if self.quality == "high":
+                    options["Resolution"] = max(res_choices, key=_dpi_score)
+                elif self.quality == "draft":
+                    options["Resolution"] = min(res_choices, key=_dpi_score)
+                else:
+                    options["Resolution"] = sorted(res_choices, key=_dpi_score)[
+                        len(res_choices) // 2
+                    ]
+            elif self.quality == "high":
+                options["Resolution"] = "600dpi"
 
             # Color
             color_choices = self._cups_option_choices(ppd, "ColorModel")
@@ -439,23 +470,30 @@ class PrintQueue:
                     if not color_choices or cand in color_choices:
                         options["ColorModel"] = cand
                         break
+                options["CNGrayscale"] = "False"
             else:
                 options["print-color-mode"] = "monochrome"
                 for cand in ("Gray", "Grayscale", "Black"):
                     if not color_choices or cand in color_choices:
                         options["ColorModel"] = cand
                         break
-                # Canon IJ grayscale toggle
                 gray_choices = self._cups_option_choices(ppd, "CNGrayscale")
                 if gray_choices:
                     for cand in gray_choices:
                         if cand.lower() in ("true", "yes", "on"):
                             options["CNGrayscale"] = cand
                             break
+                else:
+                    options["CNGrayscale"] = "True"
 
+            # Critical: plain-paper dither on glossy 4x6 looks like draft "mountains"
             media_type = self._pick_media_type(self._cups_option_choices(ppd, "MediaType"))
             if media_type:
                 options["MediaType"] = media_type
+            if self.paper_mode == "4x6":
+                options["media-type"] = "photographic-glossy"
+            else:
+                options["media-type"] = "stationery"
 
             # Keep bordered: disable Gutenprint borderless if the PPD exposes it
             border_choices = self._cups_option_choices(ppd, "StpBorderless")
@@ -468,22 +506,28 @@ class PrintQueue:
             # Minimize Canon borderless extension if a .bl size is ever selected
             ext_choices = self._cups_option_choices(ppd, "CNExtension")
             if ext_choices and str(page_size).lower().endswith(".bl"):
-                # Prefer the smallest extension value
                 options["CNExtension"] = sorted(ext_choices, key=lambda c: (len(c), c))[0]
 
-            # Page JPEG already includes safe white margins. fit-to-page is OK:
-            # any driver clip into non-imageable area eats margin, not artwork.
-            # Never use print-scaling=fill (crops).
+            # Page image already includes safe white margins. Never use fill (crops).
             options["fit-to-page"] = "true"
             options["print-scaling"] = "fit"
             options["ppi"] = str(self.print_dpi)
-            # 4x6 page image is already in native portrait PageSize orientation.
             if getattr(self, "_cups_page_landscape", self.landscape):
                 options["landscape"] = "true"
                 options["orientation-requested"] = "4"
             else:
                 options.pop("landscape", None)
                 options["orientation-requested"] = "3"
+
+            # Debug breadcrumb on the Pi: what the job actually requested
+            try:
+                dbg = self.queue_dir / "last_cups_options.txt"
+                dbg.write_text(
+                    "\n".join(f"{k}={v}" for k, v in sorted(options.items())) + "\n",
+                    encoding="utf-8",
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
             return options
         finally:
