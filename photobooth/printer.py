@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import re
 import shutil
 import sys
 import threading
@@ -292,54 +293,110 @@ class PrintQueue:
             return names
         return names
 
+    @staticmethod
+    def _parse_page_size_inches(name: str) -> tuple[float, float] | None:
+        """
+        Parse a PPD PageSize keyword into (short_edge, long_edge) inches.
+
+        Gutenprint custom sizes look like w288h432 (points) or w101.6h152.4mm.
+        Never treat digit characters inside those numbers as '4x6' tokens —
+        w360h504 is 5x7 but contains both digits 4 and 6.
+        """
+        low = name.lower().strip()
+        if low in ("4x6", "4x6.bl", "w4h6") or low.startswith("4x6"):
+            return (4.0, 6.0)
+        if low in ("5x7", "5x7.bl") or low.startswith("5x7"):
+            return (5.0, 7.0)
+        if low in ("letter", "na_letter", "letter.bl"):
+            return (8.5, 11.0)
+        if "10x15" in low or "15x10" in low:
+            return (4.0, 6.0)  # 10x15cm
+
+        m = re.match(
+            r"^w(\d+(?:\.\d+)?)h(\d+(?:\.\d+)?)(mm)?(?:\..*)?$",
+            low,
+        )
+        if m:
+            a, b = float(m.group(1)), float(m.group(2))
+            if m.group(3) == "mm":
+                a_in, b_in = a / 25.4, b / 25.4
+            else:
+                # PostScript points
+                a_in, b_in = a / 72.0, b / 72.0
+            short, long_ = sorted((a_in, b_in))
+            return (short, long_)
+
+        # Explicit inch tokens like 4inx6in
+        m = re.search(r"(\d+(?:\.\d+)?)\s*in[x×](\d+(?:\.\d+)?)\s*in", low)
+        if m:
+            return tuple(sorted((float(m.group(1)), float(m.group(2)))))  # type: ignore[return-value]
+
+        return None
+
     def _pick_cups_page_size(self, choices: list[str]) -> str:
-        """Map admin paper_mode onto a real PPD PageSize name."""
-        # Canon IJ drivers use 4X6 / 4X6.bl; Gutenprint uses w101.6h152.4mm etc.
+        """Map admin paper_mode onto a real PPD PageSize name by physical size."""
         if not choices:
             return "4X6" if self.paper_mode == "4x6" else "Letter"
 
-        lower = {c: c.lower() for c in choices}
-
         if self.paper_mode == "letter":
-            for key in ("letter", "na_letter", "usletter", "a4"):
+            lower = {c: c.lower() for c in choices}
+            for key in ("letter", "na_letter", "usletter"):
                 for name, low in lower.items():
-                    if key == low or (key in low and "small" not in low and ".bl" not in low):
+                    if key == low or (key in low and ".bl" not in low):
                         return name
+            # Dimension fallback: ~8.5x11
+            scored_letter: list[tuple[float, str]] = []
+            for name in choices:
+                dims = self._parse_page_size_inches(name)
+                if not dims:
+                    continue
+                err = abs(dims[0] - 8.5) + abs(dims[1] - 11.0)
+                if err < 0.35:
+                    scored_letter.append((err, name))
+            if scored_letter:
+                scored_letter.sort()
+                return scored_letter[0][1]
             return choices[0]
 
-        # Prefer true 4x6 / 10x15cm photo sizes.
-        # Prefer *bordered* 4X6 — borderless (.bl) oversprays and clips frame artwork.
-        scored: list[tuple[int, str]] = []
-        for name, low in lower.items():
-            score = 0
-            if low == "4x6":
-                score += 70
-            elif low == "4x6.bl":
-                score += 40
-            if any(tok in low for tok in ("4x6", "w4h6", "4inx6in", '4"x6"')):
-                score += 50
-            if "101.6" in low and "152.4" in low:
-                score += 45
-            if "102" in low and "152" in low:
-                score += 35
-            if "10x15" in low or "15x10" in low:
-                score += 30
-            if "photo" in low and ("4" in low or "6" in low):
-                score += 15
+        # 4x6 / 10x15cm — score by real inches, not digit substrings
+        target = (4.0, 6.0)
+        scored: list[tuple[float, int, str]] = []
+        for name in choices:
+            low = name.lower()
+            dims = self._parse_page_size_inches(name)
+            bonus = 0
+            if low in ("4x6",):
+                bonus += 20
             if low.endswith(".bl") or "borderless" in low or "fullbleed" in low:
-                score -= 25
+                bonus -= 30  # bordered preferred
             if "letter" in low or "a4" in low:
-                score -= 40
-            if score > 0:
-                scored.append((score, name))
-        if scored:
-            scored.sort(key=lambda t: (-t[0], t[1]))
-            return scored[0][1]
+                bonus -= 100
+            if dims is None:
+                # Named 4x6 variants without parseable custom size
+                if "4x6" in low or "4inx6in" in low or '4"x6"' in low:
+                    err = 0.0
+                elif "10x15" in low or "15x10" in low:
+                    err = 0.05
+                else:
+                    continue
+            else:
+                err = abs(dims[0] - target[0]) + abs(dims[1] - target[1])
+                # Reject obvious non-4x6 (e.g. 5x7 = w360h504)
+                if err > 0.35:
+                    continue
+            scored.append((err, -bonus, name))
 
-        for name, low in lower.items():
-            if "4" in low and "6" in low and "letter" not in low:
-                return name
-        return choices[0]
+        if scored:
+            scored.sort()
+            return scored[0][2]
+
+        # Nothing within 0.35" of 4x6 — do NOT fall through to 5x7 (w360h504).
+        # Prefer an explicit 4x6 keyword even if the PPD list was misread.
+        by_lower = {c.lower(): c for c in choices}
+        for key in ("4x6", "w288h432", "w101.6h152.4mm", "w4h6"):
+            if key in by_lower:
+                return by_lower[key]
+        return "4X6"
 
     def _pick_cups_quality(self, choices: list[str], option_name: str) -> str | None:
         # Canon IJ CNQuality: 1=High … 4=Fast (queue default is often 3)
@@ -442,23 +499,24 @@ class PrintQueue:
                 "high": "High",
             }[self.quality]
 
-            # Resolution (Canon IJ often only exposes 600dpi)
+            # Resolution — prefer a clean 600dpi (avoid odd 612x600dpi extras when 600 exists)
             res_choices = self._cups_option_choices(ppd, "Resolution")
             if res_choices:
-                # Prefer highest dpi-looking choice for high quality
-                def _dpi_score(name: str) -> int:
-                    digits = "".join(ch if ch.isdigit() else " " for ch in name)
-                    nums = [int(x) for x in digits.split() if x.isdigit()]
-                    return max(nums) if nums else 0
+                def _dpi_score(name: str) -> tuple[int, int]:
+                    low = name.lower()
+                    nums = [int(x) for x in re.findall(r"\d+", low)]
+                    primary = max(nums) if nums else 0
+                    # Prefer simple "600dpi" over "612x600dpi"
+                    neat = 1 if re.fullmatch(r"\d+dpi", low) else 0
+                    return (primary, neat)
 
+                ranked = sorted(res_choices, key=_dpi_score)
                 if self.quality == "high":
-                    options["Resolution"] = max(res_choices, key=_dpi_score)
+                    options["Resolution"] = ranked[-1]
                 elif self.quality == "draft":
-                    options["Resolution"] = min(res_choices, key=_dpi_score)
+                    options["Resolution"] = ranked[0]
                 else:
-                    options["Resolution"] = sorted(res_choices, key=_dpi_score)[
-                        len(res_choices) // 2
-                    ]
+                    options["Resolution"] = ranked[len(ranked) // 2]
             elif self.quality == "high":
                 options["Resolution"] = "600dpi"
 

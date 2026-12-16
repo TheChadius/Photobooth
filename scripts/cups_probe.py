@@ -81,7 +81,11 @@ def main() -> None:
     for k, v in sorted(built.items()):
         print(f"  {k}={v}")
 
-    print("\nQuality/media check (grainy prints usually mean these are wrong):")
+    page = built.get("PageSize", "?")
+    dims = pq._parse_page_size_inches(page)
+    dim_txt = f"{dims[0]:.2f}x{dims[1]:.2f}in" if dims else "unparsed"
+    print("\nQuality/media check (grainy / soft prints usually mean these are wrong):")
+    print(f"  PageSize={page} → {dim_txt}  (want ~4.00x6.00in, NOT 5x7/w360h504)")
     print(f"  CNQuality={built.get('CNQuality', '(missing)')}  (want 1 for High)")
     print(f"  MediaType={built.get('MediaType', '(missing)')}  (want glossypaper/otherphoto, NOT plain)")
     print(f"  Resolution={built.get('Resolution', '(missing)')}")
