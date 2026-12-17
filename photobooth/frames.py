@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -16,11 +17,43 @@ class FrameOverlay:
     label: str
     path: Path
     rgba: np.ndarray  # HxWx4 uint8, RGB order from Pillow
+    # Cached resized PIL Images and pygame Surfaces keyed by (w, h)
+    _pil_cache: dict[tuple[int, int], Image.Image] = field(default_factory=dict, repr=False)
+    _surf_cache: dict[tuple[int, int], Any] = field(default_factory=dict, repr=False)
 
     @property
     def size(self) -> tuple[int, int]:
         h, w = self.rgba.shape[:2]
         return w, h
+
+    def pil_for_size(self, size: tuple[int, int]) -> Image.Image:
+        cached = self._pil_cache.get(size)
+        if cached is not None:
+            return cached
+        img = Image.fromarray(self.rgba)
+        if img.size != size:
+            img = img.resize(size, Image.Resampling.LANCZOS)
+        # Bound cache size so switching window sizes never leaks RAM
+        if len(self._pil_cache) >= 4:
+            self._pil_cache.clear()
+        self._pil_cache[size] = img
+        return img
+
+    def surface_for_size(self, size: tuple[int, int]):  # noqa: ANN201
+        """Pre-scaled pygame.Surface (convert_alpha) for sub-millisecond live preview blits."""
+        import pygame
+
+        cached = self._surf_cache.get(size)
+        if cached is not None:
+            return cached
+        img = self.pil_for_size(size)
+        surf = pygame.image.frombuffer(img.tobytes(), size, "RGBA")
+        if pygame.display.get_surface() is not None:
+            surf = surf.convert_alpha()
+        if len(self._surf_cache) >= 6:
+            self._surf_cache.clear()
+        self._surf_cache[size] = surf
+        return surf
 
 
 def _label_from_stem(stem: str) -> str:
@@ -52,6 +85,16 @@ def none_frame() -> FrameOverlay:
     return FrameOverlay(key="none", label="No Frame", path=Path(""), rgba=rgba)
 
 
+def overlay_surface(overlay: FrameOverlay | None, size: tuple[int, int]):  # noqa: ANN201
+    """Return cached pygame.Surface for live overlay blitting, or None."""
+    if overlay is None or overlay.key == "none":
+        return None
+    w, h = size
+    if w <= 0 or h <= 0:
+        return None
+    return overlay.surface_for_size((w, h))
+
+
 def _resize_bgr(bgr: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     """Resize BGR image; AREA when shrinking, LANCZOS4 when enlarging."""
     w, h = size
@@ -68,7 +111,7 @@ def composite_bgr(
     overlay: FrameOverlay | None,
     out_size: tuple[int, int] | None = None,
 ) -> np.ndarray:
-    """Apply an RGBA overlay onto a BGR image. Optionally resize to out_size (w, h)."""
+    """Apply an RGBA overlay onto a BGR image (used for full-res still captures)."""
     if out_size is not None:
         bgr = _resize_bgr(bgr, out_size)
 
@@ -76,10 +119,7 @@ def composite_bgr(
         return bgr
 
     base = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
-    overlay_img = Image.fromarray(overlay.rgba)
-    if overlay_img.size != base.size:
-        overlay_img = overlay_img.resize(base.size, Image.Resampling.LANCZOS)
-
+    overlay_img = overlay.pil_for_size(base.size)
     composed = Image.alpha_composite(base, overlay_img).convert("RGB")
     return cv2.cvtColor(np.array(composed), cv2.COLOR_RGB2BGR)
 

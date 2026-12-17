@@ -52,5 +52,8 @@ class ThumbnailCache:
             self._cache[key] = surf
         return surf
 
+    def drop(self, path: Path) -> None:
+        self._cache.pop(str(path.resolve()), None)
+
     def invalidate(self) -> None:
         self._cache.clear()

@@ -86,6 +86,9 @@ def draw_panel(surface: pygame.Surface, rect: pygame.Rect, theme: Theme) -> None
     pygame.draw.rect(surface, theme.accent_dim, rect, width=2, border_radius=16)
 
 
+_ALPHA_PANEL_CACHE: dict[tuple, pygame.Surface] = {}
+
+
 def draw_panel_alpha(
     surface: pygame.Surface,
     rect: pygame.Rect,
@@ -94,12 +97,20 @@ def draw_panel_alpha(
     alpha: int = 160,
     radius: int = 16,
 ) -> None:
-    """Semi-opaque panel so camera preview stays visible underneath."""
-    panel = pygame.Surface(rect.size, pygame.SRCALPHA)
-    fill = (*theme.panel, alpha)
-    border = (*theme.accent_dim, min(255, alpha + 40))
-    pygame.draw.rect(panel, fill, panel.get_rect(), border_radius=radius)
-    pygame.draw.rect(panel, border, panel.get_rect(), width=2, border_radius=radius)
+    """Semi-opaque panel (cached surface so we don't allocate SRCALPHA every frame)."""
+    key = (rect.width, rect.height, theme.panel, theme.accent_dim, alpha, radius)
+    panel = _ALPHA_PANEL_CACHE.get(key)
+    if panel is None:
+        panel = pygame.Surface(rect.size, pygame.SRCALPHA)
+        fill = (*theme.panel, alpha)
+        border = (*theme.accent_dim, min(255, alpha + 40))
+        pygame.draw.rect(panel, fill, panel.get_rect(), border_radius=radius)
+        pygame.draw.rect(panel, border, panel.get_rect(), width=2, border_radius=radius)
+        if pygame.display.get_surface() is not None:
+            panel = panel.convert_alpha()
+        if len(_ALPHA_PANEL_CACHE) >= 32:
+            _ALPHA_PANEL_CACHE.clear()
+        _ALPHA_PANEL_CACHE[key] = panel
     surface.blit(panel, rect.topleft)
 
 

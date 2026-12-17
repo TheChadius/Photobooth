@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import numpy as np
 import pygame
 from PIL import Image
 
@@ -18,7 +19,13 @@ from photobooth.audio import Audio
 from photobooth.camera import Camera
 from photobooth.config import resolve_path
 from photobooth.filters import FILTER_LABELS, apply_filter, available_filters
-from photobooth.frames import FrameOverlay, composite_bgr, load_frames, none_frame
+from photobooth.frames import (
+    FrameOverlay,
+    composite_bgr,
+    load_frames,
+    none_frame,
+    overlay_surface,
+)
 from photobooth.gallery import ThumbnailCache, list_saved_photos
 from photobooth.printer import PrintQueue
 from photobooth.shutter import ShutterSwitch
@@ -73,6 +80,11 @@ class PhotoBoothApp:
         # Post-capture review (print only after confirm)
         self._review_path: Path | None = None
         self._review_bgr = None
+        self._review_surf_cache: tuple[int, tuple[int, int], pygame.Surface, tuple[int, int]] | None = None
+        self._dim_surface: pygame.Surface | None = None
+        self._flash_surface: pygame.Surface | None = None
+        self._admin_saved_count = 0
+        self._admin_saved_at = 0.0
         cap = cfg.get("capture", {})
         self._print_copies = int(cap.get("default_copies", 1))
         self._max_copies = int(cap.get("max_copies", 5))
@@ -529,6 +541,7 @@ class PhotoBoothApp:
         self._abandon_review_photo()
         self._review_path = None
         self._review_bgr = None
+        self._review_surf_cache = None
         self._start_countdown()
 
     def _abandon_review_photo(self) -> None:
@@ -552,7 +565,8 @@ class PhotoBoothApp:
                 src.replace(dest)
             except OSError:
                 pass
-        self._thumb_cache.invalidate()
+        self._thumb_cache.drop(path)
+        self._admin_saved_at = 0.0
 
     def _review_print(self) -> None:
         if self._review_path is None or not self._review_path.exists():
@@ -566,9 +580,10 @@ class PhotoBoothApp:
             self._toast(f"Dry-run · {copies}× {self._review_path.name}")
         else:
             self._toast(f"Queued {copies}× print · {self._review_path.name}")
-        self._thumb_cache.invalidate()
+        self._admin_saved_at = 0.0
         self._review_path = None
         self._review_bgr = None
+        self._review_surf_cache = None
         self._print_copies = int(self.cfg.get("capture", {}).get("default_copies", 1))
         self._set_mode(Screen.PREVIEW)
 
@@ -727,6 +742,7 @@ class PhotoBoothApp:
             self._abandon_review_photo()
             self._review_path = None
             self._review_bgr = None
+            self._review_surf_cache = None
             self._print_copies = int(self.cfg.get("capture", {}).get("default_copies", 1))
             self._set_mode(Screen.PREVIEW)
             reset = True
@@ -750,12 +766,12 @@ class PhotoBoothApp:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         final_path = self.output_dir / f"booth_{stamp}.jpg"
         # Tag 300 DPI so CUPS treats 1800x1200 as exactly 6x4" (not 72 DPI screen size).
+        # Skip optimize=True (2-pass Huffman) to keep shutter-to-Review snappy on Pi.
         Image.fromarray(cv2.cvtColor(final, cv2.COLOR_BGR2RGB)).save(
             final_path,
             format="JPEG",
             quality=95,
             dpi=(300, 300),
-            optimize=True,
         )
 
         if cap.get("save_raw", True):
@@ -765,14 +781,14 @@ class PhotoBoothApp:
                 format="JPEG",
                 quality=95,
                 dpi=(300, 300),
-                optimize=True,
             )
 
         # Hold for review — do not print until guest confirms
         self._review_path = final_path
         self._review_bgr = final
+        self._review_surf_cache = None
+        self._admin_saved_at = 0.0
         self._print_copies = int(cap.get("default_copies", 1))
-        self._thumb_cache.invalidate()
 
     @staticmethod
     def _crop_to_aspect(bgr, aspect: float):
@@ -795,31 +811,40 @@ class PhotoBoothApp:
     def _preview_frame(
         self,
         filter_name: str | None = None,
-        frame_idx: int | None = None,
         *,
         mirror: bool | None = None,
     ):
+        """Return filtered camera BGR frame; frame overlay is blitted via cached SDL surface."""
         frame = self.camera.read()
         if mirror if mirror is not None else self._mirror_preview:
             frame = cv2.flip(frame, 1)
         fname = filter_name if filter_name is not None else self.selected_filter
-        fidx = self.frame_index if frame_idx is None else frame_idx
-        filtered = apply_filter(frame, fname)
-        return composite_bgr(filtered, self.frames[fidx])
+        return apply_filter(frame, fname)
 
-    def _blit_camera(self, bgr, dest: pygame.Rect, *, fit: str = "cover") -> None:
-        """Blit BGR frame into dest. fit='cover' crops to fill; fit='contain' letterboxes."""
+    def _blit_camera(
+        self,
+        bgr,
+        dest: pygame.Rect,
+        *,
+        fit: str = "cover",
+        overlay: FrameOverlay | None = None,
+    ) -> None:
+        """Blit BGR frame into dest and optional cached frame overlay on top."""
         assert self.surface is not None
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
         if fit == "contain":
             scale = min(dest.width / w, dest.height / h)
             nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
-            resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA)
-            surf = pygame.image.frombuffer(resized.tobytes(), (nw, nh), "RGB")
+            interp = cv2.INTER_AREA if (nw < w and nh < h) else cv2.INTER_LINEAR
+            resized = np.ascontiguousarray(cv2.resize(rgb, (nw, nh), interpolation=interp))
+            surf = pygame.image.frombuffer(resized, (nw, nh), "RGB")
             x = dest.left + (dest.width - nw) // 2
             y = dest.top + (dest.height - nh) // 2
             self.surface.blit(surf, (x, y))
+            ov = overlay_surface(overlay, (nw, nh))
+            if ov is not None:
+                self.surface.blit(ov, (x, y))
             return
 
         scale = max(dest.width / w, dest.height / h)
@@ -829,9 +854,13 @@ class PhotoBoothApp:
         y0 = max(0, (nh - dest.height) // 2)
         cropped = resized[y0 : y0 + dest.height, x0 : x0 + dest.width]
         if cropped.shape[0] != dest.height or cropped.shape[1] != dest.width:
-            cropped = cv2.resize(cropped, (dest.width, dest.height))
-        surf = pygame.image.frombuffer(cropped.tobytes(), (dest.width, dest.height), "RGB")
+            cropped = cv2.resize(cropped, (dest.width, dest.height), interpolation=cv2.INTER_LINEAR)
+        cropped = np.ascontiguousarray(cropped)
+        surf = pygame.image.frombuffer(cropped, (dest.width, dest.height), "RGB")
         self.surface.blit(surf, dest.topleft)
+        ov = overlay_surface(overlay, (dest.width, dest.height))
+        if ov is not None:
+            self.surface.blit(ov, dest.topleft)
 
     def _draw(self) -> None:
         assert self.surface is not None and self.theme is not None
@@ -848,10 +877,13 @@ class PhotoBoothApp:
             self._draw_preview()
 
         if self.screen_mode == Screen.FLASH:
-            flash = pygame.Surface(self.surface.get_size())
-            flash.fill((255, 255, 255))
-            flash.set_alpha(210)
-            self.surface.blit(flash, (0, 0))
+            size = self.surface.get_size()
+            if self._flash_surface is None or self._flash_surface.get_size() != size:
+                flash = pygame.Surface(size)
+                flash.fill((255, 255, 255))
+                flash.set_alpha(210)
+                self._flash_surface = flash.convert()
+            self.surface.blit(self._flash_surface, (0, 0))
 
         if self._menu_open:
             self._draw_flyout()
@@ -892,9 +924,11 @@ class PhotoBoothApp:
         theme = self.theme
         w, h = self.surface.get_size()
 
-        dim = pygame.Surface((w, h), pygame.SRCALPHA)
-        dim.fill((0, 0, 0, 120))
-        self.surface.blit(dim, (0, 0))
+        if self._dim_surface is None or self._dim_surface.get_size() != (w, h):
+            dim = pygame.Surface((w, h), pygame.SRCALPHA)
+            dim.fill((0, 0, 0, 120))
+            self._dim_surface = dim.convert_alpha()
+        self.surface.blit(self._dim_surface, (0, 0))
 
         panel = self._flyout_rect
         pygame.draw.rect(self.surface, theme.panel, panel)
@@ -934,9 +968,10 @@ class PhotoBoothApp:
 
         content_h = 0
         for path in self._gallery_paths:
-            thumb = self._thumb_cache.get(path)
             rect = pygame.Rect(panel.left + pad, y, THUMB_W, THUMB_H)
             if rect.bottom >= list_top and rect.top <= list_bottom:
+                # Decode thumbnails lazily only when visible on screen
+                thumb = self._thumb_cache.get(path)
                 if thumb is not None:
                     self.surface.blit(thumb, rect.topleft)
                 else:
@@ -1048,12 +1083,24 @@ class PhotoBoothApp:
             midtop=True,
         )
 
-        # Photo in the open middle band above the action row
+        # Photo in the open middle band above the action row (cached scaled surface)
         btn_top = self._buttons["review_retake"].rect.top
         photo_area = pygame.Rect(40, 70, w - 80, max(160, btn_top - 90))
         draw_panel_alpha(self.surface, photo_area, theme, alpha=90)
         if self._review_bgr is not None:
-            self._blit_camera(self._review_bgr, photo_area.inflate(-16, -16), fit="contain")
+            inner = photo_area.inflate(-16, -16)
+            cache = self._review_surf_cache
+            if cache is None or cache[0] != id(self._review_bgr) or cache[1] != inner.size:
+                rgb = cv2.cvtColor(self._review_bgr, cv2.COLOR_BGR2RGB)
+                rh, rw = rgb.shape[:2]
+                scale = min(inner.width / rw, inner.height / rh)
+                nw, nh = max(1, int(rw * scale)), max(1, int(rh * scale))
+                resized = np.ascontiguousarray(cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA))
+                surf = pygame.image.frombuffer(resized, (nw, nh), "RGB").convert()
+                pos = (inner.left + (inner.width - nw) // 2, inner.top + (inner.height - nh) // 2)
+                self._review_surf_cache = (id(self._review_bgr), inner.size, surf, pos)
+            _, _, surf, pos = self._review_surf_cache
+            self.surface.blit(surf, pos)
 
         # Copies label between − / +
         copies_box = getattr(self, "_copies_label_rect", pygame.Rect(w // 2 - 50, btn_top, 100, 88))
@@ -1084,7 +1131,7 @@ class PhotoBoothApp:
         theme = self.theme
         w, h = self.surface.get_size()
         preview = self._preview_frame()
-        self._blit_camera(preview, pygame.Rect(0, 0, w, h))
+        self._blit_camera(preview, pygame.Rect(0, 0, w, h), overlay=self.selected_frame)
 
         meta = f"{FILTER_LABELS.get(self.selected_filter, self.selected_filter)}  ·  {self.selected_frame.label}"
         meta_img = theme.font_xs.render(meta, True, (255, 255, 255))
@@ -1180,10 +1227,14 @@ class PhotoBoothApp:
 
         preview = self._preview_frame(
             filter_name=self.filters[self._draft_filter],
-            frame_idx=self._draft_frame,
         )
         # Contain (not cover) so frame borders stay fully visible
-        self._blit_camera(preview, preview_area.inflate(-16, -16), fit="contain")
+        self._blit_camera(
+            preview,
+            preview_area.inflate(-16, -16),
+            fit="contain",
+            overlay=self.frames[self._draft_frame],
+        )
 
         for name in (
             "filter_prev",
@@ -1367,7 +1418,11 @@ class PhotoBoothApp:
             color=theme.text_muted,
             max_width=w - 48,
         )
-        status = f"Saved {len(list_saved_photos(self.output_dir))} · jobs done {self.printer.jobs_done}"
+        now = time.time()
+        if now - self._admin_saved_at >= 2.0:
+            self._admin_saved_count = len(list_saved_photos(self.output_dir))
+            self._admin_saved_at = now
+        status = f"Saved {self._admin_saved_count} · jobs done {self.printer.jobs_done}"
         draw_label(
             self.surface,
             status,
