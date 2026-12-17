@@ -40,7 +40,8 @@ capture:
 printer:
   enabled: true
   # CUPS printer name on Raspberry Pi / Linux
-  cups_name: Canon_MG5420
+  # MG5420_IPP (IPP Everywhere) gives much sharper prints than Gutenprint Canon_MG5420
+  cups_name: MG5420_IPP
   # On Windows: use the exact printer name from Settings → Printers
   # Leave empty to auto-pick the default printer
   windows_name: "Canon MG5400 series Printer"
@@ -61,8 +62,9 @@ printer:
   safe_margin_in: 0.06
   margin_pad_in: 0.0
   print_dpi: 300
-  # StpFullBleed overspray compensation (viewed landscape edges, inches).
-  # Left needs more on the MG5420; keeps frame index marks / text gaps on paper.
+  # IPP Everywhere borderless inset (0.0 = edge-to-edge; bump to ~0.06 if overspray clips frame text)
+  ipp_bleed_inset_in: 0.0
+  # Gutenprint-only StpFullBleed overspray compensation (viewed landscape edges, inches)
   fullbleed_inset_in:
     left: 0.22
     right: 0.14

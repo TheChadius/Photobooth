@@ -46,13 +46,15 @@ class PrintQueue:
         self.safe_margin_in = float(pcfg.get("safe_margin_in", 0.06))
         self.print_dpi = int(pcfg.get("print_dpi", 300))
         self.margin_pad_in = float(pcfg.get("margin_pad_in", 0.0))
-        # Full-bleed overspray compensation (inches, *viewed* landscape edges).
+        # Full-bleed overspray compensation for Gutenprint (inches, *viewed* landscape edges).
         # StpFullBleed prints past the paper; without inset, frame index marks vanish.
         fb = pcfg.get("fullbleed_inset_in", {}) or {}
         self.fb_left_in = float(fb.get("left", 0.22))
         self.fb_right_in = float(fb.get("right", 0.14))
         self.fb_top_in = float(fb.get("top", 0.14))
         self.fb_bottom_in = float(fb.get("bottom", 0.14))
+        # IPP Everywhere borderless inset (0.0 = pure edge-to-edge; bump to ~0.06 if overspray clips text)
+        self.ipp_bleed_inset_in = float(pcfg.get("ipp_bleed_inset_in", 0.0))
 
         queue_dir = pcfg.get("queue_dir", "output/print_queue")
         self.queue_dir = root / queue_dir if not Path(queue_dir).is_absolute() else Path(queue_dir)
@@ -164,9 +166,19 @@ class PrintQueue:
             raise RuntimeError(
                 f"CUPS printer '{self.cups_name}' not found. Available: {available}"
             )
-        # Pre-layout onto the physical page with safe margins so the driver
-        # cannot clip frame artwork (MG5420 imageable area is asymmetric).
-        print_path = self._prepare_cups_page(image_path)
+        # Detect IPP Everywhere vs Gutenprint so we only apply Gutenprint's
+        # asymmetric overspray workaround on Gutenprint queues.
+        ppd, ppd_path, _err = self._load_cups_ppd(conn, self.cups_name)
+        try:
+            is_ipp = self._is_ipp_everywhere_ppd(ppd)
+        finally:
+            if ppd_path:
+                try:
+                    Path(ppd_path).unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        print_path = self._prepare_cups_page(image_path, is_ipp=is_ipp)
         options = self._build_cups_options(conn, self.cups_name)
         try:
             conn.printFile(self.cups_name, str(print_path), "PhotoBooth", options)
@@ -199,14 +211,32 @@ class PrintQueue:
         b = sum(p[2] for p in pixels) // n
         return (r, g, b)
 
-    def _prepare_cups_page(self, image_path: Path) -> Path:
+    def _is_ipp_everywhere_ppd(self, ppd) -> bool:  # noqa: ANN001
+        """True when the queue uses IPP Everywhere / driverless rather than Gutenprint or Canon IJ."""
+        if ppd is None:
+            return False
+        keywords = self._list_cups_option_keywords(ppd)
+        if any(k.startswith("Stp") or k == "CNQuality" for k in keywords):
+            return False
+        try:
+            nick = ppd.findAttr("NickName")
+            if nick and any(
+                tok in str(nick.value).lower()
+                for tok in ("everywhere", "driverless", "airprint", "ipp")
+            ):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    def _prepare_cups_page(self, image_path: Path, *, is_ipp: bool = False) -> Path:
         """
-        Build a page-sized image matched to the PPD PageSize orientation.
+        Build a lossless PNG page matched to the PPD PageSize orientation.
 
         MG5420 4x6 is portrait in the PPD. Landscape booth photos are rotated
-        CCW (view-left → page-bottom). StpFullBleed oversprays past the paper;
-        we inset content so frame index marks survive, with extra inset on the
-        viewed left (page bottom), and fill the bleed with the frame edge color.
+        CCW (view-left → page-bottom). On Gutenprint, StpFullBleed oversprays
+        asymmetrically so we apply fullbleed_inset_in. On IPP Everywhere, Canon's
+        firmware handles screening cleanly so we use ipp_bleed_inset_in (default 0).
         """
         from PIL import Image
 
@@ -219,10 +249,14 @@ class PrintQueue:
             # Landscape → portrait: view L/R/T/B map to page bottom/top/left/right
             if photo.width >= photo.height:
                 photo = photo.rotate(90, expand=True)
-            ml = self.fb_top_in + pad  # view top
-            mr = self.fb_bottom_in + pad  # view bottom
-            mt = self.fb_right_in + pad  # view right
-            mb = self.fb_left_in + pad  # view left (needs the most)
+            if is_ipp:
+                edge = max(0.0, self.ipp_bleed_inset_in)
+                ml = mr = mt = mb = edge
+            else:
+                ml = self.fb_top_in + pad  # view top
+                mr = self.fb_bottom_in + pad  # view bottom
+                mt = self.fb_right_in + pad  # view right
+                mb = self.fb_left_in + pad  # view left (needs the most)
             use_cups_landscape = False
         elif self.landscape:
             page_w_in, page_h_in = (11.0, 8.5) if self.paper_mode == "letter" else (6.0, 4.0)
@@ -327,11 +361,20 @@ class PrintQueue:
         w360h504 is 5x7 but contains both digits 4 and 6.
         """
         low = name.lower().strip()
-        if low in ("4x6", "4x6.bl", "w4h6") or low.startswith("4x6"):
+        if (
+            low in ("4x6", "4x6.bl", "w4h6")
+            or low.startswith("4x6")
+            or "na_index-4x6" in low
+            or "4x6in" in low
+        ):
             return (4.0, 6.0)
-        if low in ("5x7", "5x7.bl") or low.startswith("5x7"):
+        if low in ("5x7", "5x7.bl") or low.startswith("5x7") or "5x7in" in low:
             return (5.0, 7.0)
-        if low in ("letter", "na_letter", "letter.bl"):
+        if (
+            low in ("letter", "na_letter", "letter.bl")
+            or low.startswith("letter")
+            or "na_letter" in low
+        ):
             return (8.5, 11.0)
         if "10x15" in low or "15x10" in low:
             return (4.0, 6.0)  # 10x15cm
@@ -357,20 +400,36 @@ class PrintQueue:
 
         return None
 
-    def _pick_cups_page_size(self, choices: list[str]) -> str:
+    @staticmethod
+    def _is_borderless_page_size(name: str) -> bool:
+        low = name.lower()
+        return low.endswith(".bl") or "borderless" in low or "fullbleed" in low
+
+    def _pick_cups_page_size(
+        self,
+        choices: list[str],
+        *,
+        prefer_borderless: bool = False,
+    ) -> str:
         """Map admin paper_mode onto a real PPD PageSize name by physical size."""
         if not choices:
-            return "4X6" if self.paper_mode == "4x6" else "Letter"
+            return "4x6.Borderless" if (self.paper_mode == "4x6" and prefer_borderless) else (
+                "4X6" if self.paper_mode == "4x6" else "Letter"
+            )
 
         if self.paper_mode == "letter":
             lower = {c: c.lower() for c in choices}
             for key in ("letter", "na_letter", "usletter"):
                 for name, low in lower.items():
-                    if key == low or (key in low and ".bl" not in low):
+                    if key == low or (
+                        key in low and not self._is_borderless_page_size(name)
+                    ):
                         return name
             # Dimension fallback: ~8.5x11
             scored_letter: list[tuple[float, str]] = []
             for name in choices:
+                if self._is_borderless_page_size(name):
+                    continue
                 dims = self._parse_page_size_inches(name)
                 if not dims:
                     continue
@@ -389,10 +448,10 @@ class PrintQueue:
             low = name.lower()
             dims = self._parse_page_size_inches(name)
             bonus = 0
-            if low in ("4x6",):
+            if low in ("4x6", "4x6.borderless", "na_index-4x6_4x6in.borderless"):
                 bonus += 20
-            if low.endswith(".bl") or "borderless" in low or "fullbleed" in low:
-                bonus -= 30  # bordered preferred
+            if self._is_borderless_page_size(name):
+                bonus += 40 if prefer_borderless else -30
             if "letter" in low or "a4" in low:
                 bonus -= 100
             if dims is None:
@@ -415,9 +474,15 @@ class PrintQueue:
             return scored[0][2]
 
         # Nothing within 0.35" of 4x6 — do NOT fall through to 5x7 (w360h504).
-        # Prefer an explicit 4x6 keyword even if the PPD list was misread.
         by_lower = {c.lower(): c for c in choices}
-        for key in ("4x6", "w288h432", "w101.6h152.4mm", "w4h6"):
+        for key in (
+            "4x6.borderless",
+            "na_index-4x6_4x6in.borderless",
+            "4x6",
+            "w288h432",
+            "w101.6h152.4mm",
+            "w4h6",
+        ):
             if key in by_lower:
                 return by_lower[key]
         return "4X6"
@@ -534,14 +599,16 @@ class PrintQueue:
         # Queue default is plain — coarse dither on glossy 4x6.
         if self.paper_mode == "letter":
             if not choices:
-                return "plain"
+                return "stationery"
             for cand in choices:
-                if "plain" in cand.lower():
+                low = cand.lower()
+                if "stationery" in low or "plain" in low:
                     return cand
-            return "plain"
+            return choices[0]
 
-        # Match the working lp line: PhotoPlusGloss2 beats generic GlossyPaper
+        # IPP Everywhere glossy names first, then Gutenprint / Canon IJ names
         prefer = (
+            "photographic-glossy",
             "PhotoPlusGloss2",
             "PhotoPlusGLoss2",
             "PhotopaperPlus",
@@ -550,15 +617,17 @@ class PrintQueue:
             "proplatinum",
             "PhotoProSemiGloss",
             "semigloss",
+            "photographic-semi-gloss",
             "GlossyPaper",
             "glossypaper",
+            "photographic",
             "PhotopaperOther",
             "otherphoto",
             "PhotopaperMatte",
             "matte",
         )
         if not choices:
-            return "PhotoPlusGloss2"
+            return "photographic-glossy"
         lower_map = {c.lower(): c for c in choices}
         for token in prefer:
             if token.lower() in lower_map:
@@ -567,7 +636,7 @@ class PrintQueue:
             low = cand.lower()
             if "gloss" in low or "photo" in low:
                 return cand
-        return "PhotoPlusGloss2"
+        return choices[0]
 
     def _pick_bool_choice(self, choices: list[str], want_true: bool) -> str | None:
         if not choices:
@@ -583,17 +652,97 @@ class PrintQueue:
                 return cand
         return None
 
+    def _build_ipp_everywhere_options(self, ppd, base: dict[str, str]) -> dict[str, str]:  # noqa: ANN001
+        """Clean IPP Everywhere options (e.g. MG5420_IPP) with borderless 4x6 support."""
+        options = dict(base)
+        page_choices = self._cups_option_choices(ppd, "PageSize")
+        page_size = self._pick_cups_page_size(
+            page_choices,
+            prefer_borderless=(self.paper_mode == "4x6"),
+        )
+
+        if self.paper_mode == "4x6":
+            if self._is_borderless_page_size(page_size):
+                # Do NOT also set `media=` — CUPS can let `media` override `.Borderless` PageSize.
+                options["PageSize"] = page_size
+            else:
+                # Printer PPD did not expose a `.Borderless` PageSize — request zero margins via media-col.
+                # (Standalone `-o media-top-margin=0` is ignored by CUPS IPP Everywhere.)
+                options["media-col"] = (
+                    "{media-size={x-dimension=10160 y-dimension=15240} "
+                    "media-top-margin=0 media-bottom-margin=0 "
+                    "media-left-margin=0 media-right-margin=0 "
+                    "media-type=photographic-glossy}"
+                )
+            options["media-type"] = "photographic-glossy"
+            options["print-scaling"] = "fill"
+        else:
+            options["PageSize"] = page_size
+            options["media-type"] = "stationery"
+            options["print-scaling"] = "fit"
+
+        media_type_choices = self._cups_option_choices(ppd, "MediaType")
+        if media_type_choices:
+            media_type = self._pick_media_type(media_type_choices)
+            if media_type:
+                options["MediaType"] = media_type
+
+        options["print-quality"] = {"draft": "3", "normal": "4", "high": "5"}[self.quality]
+        if self._cups_option_choices(ppd, "cupsPrintQuality"):
+            options["cupsPrintQuality"] = {
+                "draft": "Draft",
+                "normal": "Normal",
+                "high": "High",
+            }[self.quality]
+
+        color_choices = self._cups_option_choices(ppd, "ColorModel")
+        if self.color:
+            options["print-color-mode"] = "color"
+            if color_choices:
+                for cand in ("RGB", "Color", "CMYK"):
+                    if cand in color_choices:
+                        options["ColorModel"] = cand
+                        break
+        else:
+            options["print-color-mode"] = "monochrome"
+            if color_choices:
+                for cand in ("Gray", "Grayscale", "Black"):
+                    if cand in color_choices:
+                        options["ColorModel"] = cand
+                        break
+
+        options.pop("fit-to-page", None)
+        if getattr(self, "_cups_page_landscape", self.landscape):
+            options["landscape"] = "true"
+            options["orientation-requested"] = "4"
+        else:
+            options.pop("landscape", None)
+            options["orientation-requested"] = "3"
+
+        return options
+
     def _build_cups_options(self, conn, printer_name: str) -> dict[str, str]:  # noqa: ANN001
         """
         Build per-job CUPS options from Admin settings.
 
-        Important: PPD choice names must match exactly or CUPS silently falls back
-        to the queue defaults (often Letter + Draft). On the MG5420, Letter pulls
-        the lower cassette (plain paper); 4X6 pulls the upper cassette (4x6).
+        Auto-detects IPP Everywhere queues (e.g. MG5420_IPP) vs Gutenprint/Canon IJ
+        so we never send ignored Gutenprint flags to a driverless IPP queue.
         """
         options: dict[str, str] = {str(k): str(v) for k, v in self.media.items()}
         ppd, ppd_path, _err = self._load_cups_ppd(conn, printer_name)
         try:
+            if self._is_ipp_everywhere_ppd(ppd):
+                options = self._build_ipp_everywhere_options(ppd, options)
+                try:
+                    dbg = self.queue_dir / "last_cups_options.txt"
+                    dbg.write_text(
+                        "\n".join(f"{k}={v}" for k, v in sorted(options.items())) + "\n",
+                        encoding="utf-8",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                return options
+
             page_choices = self._cups_option_choices(ppd, "PageSize")
             page_size = self._pick_cups_page_size(page_choices)
             options["PageSize"] = page_size

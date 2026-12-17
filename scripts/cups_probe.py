@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""List CUPS printers and key PPD choices (run on the Pi)."""
+"""List CUPS printers and key PPD choices (run on the Pi).
+
+Usage:
+  python scripts/cups_probe.py                # inspects configured cups_name
+  python scripts/cups_probe.py MG5420_IPP     # inspects a specific queue
+"""
 
 from __future__ import annotations
 
@@ -21,10 +26,13 @@ def main() -> None:
 
     cfg = load_config()
     pq = PrintQueue(cfg, ROOT)
+    if len(sys.argv) > 1:
+        pq.cups_name = sys.argv[1]
+
     conn = cups.Connection()
     printers = conn.getPrinters()
     print("Printers:", ", ".join(printers) or "(none)")
-    print("Configured cups_name:", pq.cups_name)
+    print("Target cups_name:", pq.cups_name)
     print("Admin profile:", pq.profile_summary())
     if pq.cups_name not in printers:
         raise SystemExit(f"Printer '{pq.cups_name}' not found.")
@@ -34,11 +42,14 @@ def main() -> None:
     print("device-uri:", info.get("device-uri", "?"))
 
     ppd, ppd_path, err = pq._load_cups_ppd(conn, pq.cups_name)
+    is_ipp = False
     if err:
         print("PPD load error:", err)
     elif ppd is None:
         print("PPD load error: (unknown)")
     else:
+        is_ipp = pq._is_ipp_everywhere_ppd(ppd)
+        print("Detected driver mode:", "IPP Everywhere" if is_ipp else "Gutenprint / PPD")
         try:
             nick = ppd.findAttr("NickName")
             print("PPD NickName:", nick.value if nick else "(none)")
@@ -50,23 +61,30 @@ def main() -> None:
         if keywords:
             print("  " + ", ".join(keywords[:40]) + (" ..." if len(keywords) > 40 else ""))
 
+        page_choices = pq._cups_option_choices(ppd, "PageSize")
+        four_by_six = [
+            c
+            for c in page_choices
+            if any(tok in c.lower() for tok in ("4x6", "10x15", "288", "borderless", "fullbleed"))
+        ]
+        print(f"\n4x6 / Borderless PageSize matches ({len(four_by_six)} of {len(page_choices)}):")
+        for c in four_by_six:
+            print(f"  - {c}")
+
         for opt in (
-            "PageSize",
             "MediaType",
-            "CNQuality",
+            "cupsPrintQuality",
             "StpQuality",
-            "Quality",
             "ColorModel",
             "InputSlot",
-            "StpBorderless",
-            "CNGrayscale",
+            "StpFullBleed",
         ):
             choices = pq._cups_option_choices(ppd, opt)
+            if not choices:
+                continue
             print(f"\n{opt} ({len(choices)}):")
             for c in choices[:30]:
                 print(f"  - {c}")
-            if len(choices) > 30:
-                print(f"  ... +{len(choices) - 30} more")
 
     if ppd_path:
         try:
@@ -81,29 +99,14 @@ def main() -> None:
     for k, v in sorted(built.items()):
         print(f"  {k}={v}")
 
-    page = built.get("PageSize", "?")
-    dims = pq._parse_page_size_inches(page)
-    dim_txt = f"{dims[0]:.2f}x{dims[1]:.2f}in" if dims else "unparsed"
-    print("\nQuality/media check (grainy / soft prints usually mean these are wrong):")
-    print(f"  PageSize={page} -> {dim_txt}  (want ~4.00x6.00in, NOT 5x7/w360h504)")
-    print(f"  StpQuality={built.get('StpQuality', '(missing)')}  (want None/Manual so PHOTO HIGH applies)")
-    print(f"  StpImageType={built.get('StpImageType', '(missing)')}  (want Photo)")
-    print(f"  StpDither={built.get('StpDither', '(missing)')}  (want EvenTone)")
-    shrink = built.get("StpShrinkOutput") or built.get("StpiShrinkOutput") or "(missing)"
-    print(f"  StpShrinkOutput={shrink}  (want Expand)")
-    bleed = built.get("StpFullBleed") or built.get("StpBorderless") or "(missing)"
-    print(f"  StpFullBleed/Borderless={bleed}  (want True for edge-to-edge)")
-    print(f"  MediaType={built.get('MediaType', '(missing)')}  (want PhotoPlusGloss2)")
-    print(
-        f"  Resolution={built.get('Resolution', '(missing)')}  "
-        "(want 605x600dpi PHOTO HIGH; 612x600dpi is T-SHIRT)"
-    )
-
-    print(
-        "\nNote: On the MG5420, PageSize=4X6 feeds the upper cassette; "
-        "Letter/A4 feeds the lower cassette. Prefer bordered 4X6 (not 4X6.bl) "
-        "so frame artwork is not clipped by borderless overspray."
-    )
+    if is_ipp:
+        print("\nIPP Everywhere borderless check:")
+        if "PageSize" in built and pq._is_borderless_page_size(built["PageSize"]):
+            print(f"  Using borderless PPD size: PageSize={built['PageSize']}")
+        elif "media-col" in built:
+            print("  No .Borderless PageSize in PPD -> falling back to zero-margin media-col")
+        else:
+            print(f"  PageSize={built.get('PageSize', '(missing)')}")
 
 
 if __name__ == "__main__":
