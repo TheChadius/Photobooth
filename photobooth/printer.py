@@ -212,9 +212,12 @@ class PrintQueue:
         return (r, g, b)
 
     def _is_ipp_everywhere_ppd(self, ppd) -> bool:  # noqa: ANN001
-        """True when the queue uses IPP Everywhere / driverless rather than Gutenprint or Canon IJ."""
+        """True when the queue is IPP Everywhere / driverless / raw AirPrint (no Gutenprint/Canon PPD)."""
         if ppd is None:
-            return False
+            # PPD-less raw IPP queue (e.g. MG5420_IPP when `-m everywhere` couldn't
+            # build a PPD for AirPrint URF/JPEG) must receive standard IPP + JPEG,
+            # never Gutenprint flags or PNG.
+            return True
         keywords = self._list_cups_option_keywords(ppd)
         if any(k.startswith("Stp") or k == "CNQuality" for k in keywords):
             return False
@@ -288,6 +291,14 @@ class PrintQueue:
         x0 = left + (box_w - new_w) // 2
         y0 = top + (box_h - new_h) // 2
         canvas.paste(resized, (x0, y0))
+
+        if is_ipp:
+            # AirPrint / raw IPP printers (like MG5420) accept image/jpeg and often
+            # reject image/png with "Print job was not accepted". subsampling=0 (4:4:4)
+            # at Q98 keeps gold frame text and fine lines sharp with zero chroma blur.
+            out = self.queue_dir / f"_cups_page_{image_path.stem}.jpg"
+            canvas.save(out, format="JPEG", quality=98, subsampling=0, dpi=(dpi, dpi))
+            return out
 
         out = self.queue_dir / f"_cups_page_{image_path.stem}.png"
         canvas.save(out, format="PNG", dpi=(dpi, dpi), optimize=True)
@@ -653,8 +664,29 @@ class PrintQueue:
         return None
 
     def _build_ipp_everywhere_options(self, ppd, base: dict[str, str]) -> dict[str, str]:  # noqa: ANN001
-        """Clean IPP Everywhere options (e.g. MG5420_IPP) with borderless 4x6 support."""
+        """Clean IPP Everywhere / AirPrint options (e.g. MG5420_IPP)."""
         options = dict(base)
+
+        if ppd is None:
+            # Raw / PPD-less AirPrint queue: only send standard PWG IPP attributes
+            # that the MG5420 firmware accepts (avoid PPD PageSize or raw media-col).
+            if self.paper_mode == "4x6":
+                options["media"] = "na_index-4x6_4x6in"
+                options["media-type"] = "photographic-glossy"
+                options["print-scaling"] = "fill"
+            else:
+                options["media"] = "na_letter_8.5x11in"
+                options["media-type"] = "stationery"
+                options["print-scaling"] = "fit"
+            options["print-quality"] = {"draft": "3", "normal": "4", "high": "5"}[self.quality]
+            options["print-color-mode"] = "color" if self.color else "monochrome"
+            options.pop("fit-to-page", None)
+            if getattr(self, "_cups_page_landscape", self.landscape):
+                options["orientation-requested"] = "4"
+            else:
+                options["orientation-requested"] = "3"
+            return options
+
         page_choices = self._cups_option_choices(ppd, "PageSize")
         page_size = self._pick_cups_page_size(
             page_choices,
@@ -666,14 +698,7 @@ class PrintQueue:
                 # Do NOT also set `media=` — CUPS can let `media` override `.Borderless` PageSize.
                 options["PageSize"] = page_size
             else:
-                # Printer PPD did not expose a `.Borderless` PageSize — request zero margins via media-col.
-                # (Standalone `-o media-top-margin=0` is ignored by CUPS IPP Everywhere.)
-                options["media-col"] = (
-                    "{media-size={x-dimension=10160 y-dimension=15240} "
-                    "media-top-margin=0 media-bottom-margin=0 "
-                    "media-left-margin=0 media-right-margin=0 "
-                    "media-type=photographic-glossy}"
-                )
+                options["PageSize"] = page_size
             options["media-type"] = "photographic-glossy"
             options["print-scaling"] = "fill"
         else:

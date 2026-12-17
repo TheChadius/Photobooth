@@ -42,14 +42,15 @@ def main() -> None:
     print("device-uri:", info.get("device-uri", "?"))
 
     ppd, ppd_path, err = pq._load_cups_ppd(conn, pq.cups_name)
-    is_ipp = False
+    is_ipp = pq._is_ipp_everywhere_ppd(ppd)
     if err:
         print("PPD load error:", err)
+        print("Detected driver mode: Raw IPP / AirPrint (no PPD — will send Q98 JPEG + PWG IPP options)")
     elif ppd is None:
         print("PPD load error: (unknown)")
+        print("Detected driver mode: Raw IPP / AirPrint (no PPD — will send Q98 JPEG + PWG IPP options)")
     else:
-        is_ipp = pq._is_ipp_everywhere_ppd(ppd)
-        print("Detected driver mode:", "IPP Everywhere" if is_ipp else "Gutenprint / PPD")
+        print("Detected driver mode:", "IPP Everywhere / Driverless PPD" if is_ipp else "Gutenprint / PPD")
         try:
             nick = ppd.findAttr("NickName")
             print("PPD NickName:", nick.value if nick else "(none)")
