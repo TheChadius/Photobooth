@@ -43,10 +43,16 @@ class PrintQueue:
         # Exact Windows form name from the Canon driver (see EnumForms)
         self.windows_form_4x6 = str(pcfg.get("windows_form_4x6", '4"x6" 10x15cm'))
         self.windows_form_letter = str(pcfg.get("windows_form_letter", "Letter"))
-        # Small page inset only — large margins + fit-to-page was shrinking photos twice.
         self.safe_margin_in = float(pcfg.get("safe_margin_in", 0.06))
         self.print_dpi = int(pcfg.get("print_dpi", 300))
         self.margin_pad_in = float(pcfg.get("margin_pad_in", 0.0))
+        # Full-bleed overspray compensation (inches, *viewed* landscape edges).
+        # StpFullBleed prints past the paper; without inset, frame index marks vanish.
+        fb = pcfg.get("fullbleed_inset_in", {}) or {}
+        self.fb_left_in = float(fb.get("left", 0.22))
+        self.fb_right_in = float(fb.get("right", 0.14))
+        self.fb_top_in = float(fb.get("top", 0.14))
+        self.fb_bottom_in = float(fb.get("bottom", 0.14))
 
         queue_dir = pcfg.get("queue_dir", "output/print_queue")
         self.queue_dir = root / queue_dir if not Path(queue_dir).is_absolute() else Path(queue_dir)
@@ -171,15 +177,36 @@ class PrintQueue:
                 except Exception:  # noqa: BLE001
                     pass
 
+    @staticmethod
+    def _edge_fill_color(photo) -> tuple[int, int, int]:  # noqa: ANN001
+        """Sample outer pixels so full-bleed overspray matches the frame edge."""
+        w, h = photo.size
+        band = max(2, min(w, h) // 40)
+        patches = [
+            photo.crop((0, 0, w, band)),
+            photo.crop((0, h - band, w, h)),
+            photo.crop((0, 0, band, h)),
+            photo.crop((w - band, 0, w, h)),
+        ]
+        pixels: list[tuple[int, int, int]] = []
+        for patch in patches:
+            pixels.extend(patch.getdata())  # type: ignore[arg-type]
+        if not pixels:
+            return (0, 0, 0)
+        n = len(pixels)
+        r = sum(p[0] for p in pixels) // n
+        g = sum(p[1] for p in pixels) // n
+        b = sum(p[2] for p in pixels) // n
+        return (r, g, b)
+
     def _prepare_cups_page(self, image_path: Path) -> Path:
         """
-        Build a page-sized JPEG matched to the PPD PageSize orientation.
+        Build a page-sized image matched to the PPD PageSize orientation.
 
-        MG5420 4X6 is defined portrait (4x6). We rotate the landscape booth
-        photo into that portrait page and print *without* CUPS landscape, so
-        the driver does not apply a second rotation. Margins follow the PPD
-        HWMargins (bottom is largest) — after you view the print landscape,
-        that larger margin lands on the left (where clipping was worst).
+        MG5420 4x6 is portrait in the PPD. Landscape booth photos are rotated
+        CCW (view-left → page-bottom). StpFullBleed oversprays past the paper;
+        we inset content so frame index marks survive, with extra inset on the
+        viewed left (page bottom), and fill the bleed with the frame edge color.
         """
         from PIL import Image
 
@@ -188,23 +215,22 @@ class PrintQueue:
         photo = Image.open(image_path).convert("RGB")
 
         if self.paper_mode == "4x6":
-            # Native Gutenprint/Canon PageSize box (inches). Tiny inset only —
-            # Gutenprint StpiShrinkOutput=Expand fills the imageable area.
             page_w_in, page_h_in = 4.0, 6.0
-            # Near full-bleed; StpBorderless + Expand handle edge overspray
-            edge = max(0.0, self.safe_margin_in) + pad
-            ml = mr = mt = mb = edge
-            # Landscape photo → portrait page; CCW puts photo-left on page-bottom
+            # Landscape → portrait: view L/R/T/B map to page bottom/top/left/right
             if photo.width >= photo.height:
                 photo = photo.rotate(90, expand=True)
+            ml = self.fb_top_in + pad  # view top
+            mr = self.fb_bottom_in + pad  # view bottom
+            mt = self.fb_right_in + pad  # view right
+            mb = self.fb_left_in + pad  # view left (needs the most)
             use_cups_landscape = False
         elif self.landscape:
             page_w_in, page_h_in = (11.0, 8.5) if self.paper_mode == "letter" else (6.0, 4.0)
-            ml = mr = mt = mb = self.safe_margin_in
+            ml = mr = mt = mb = self.safe_margin_in + pad
             use_cups_landscape = True
         else:
             page_w_in, page_h_in = (8.5, 11.0) if self.paper_mode == "letter" else (4.0, 6.0)
-            ml = mr = mt = mb = self.safe_margin_in
+            ml = mr = mt = mb = self.safe_margin_in + pad
             use_cups_landscape = False
 
         self._cups_page_landscape = use_cups_landscape
@@ -223,12 +249,12 @@ class PrintQueue:
         new_h = max(1, int(round(photo.height * scale)))
         resized = photo.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-        canvas = Image.new("RGB", (page_w, page_h), (255, 255, 255))
+        fill = self._edge_fill_color(resized)
+        canvas = Image.new("RGB", (page_w, page_h), fill)
         x0 = left + (box_w - new_w) // 2
         y0 = top + (box_h - new_h) // 2
         canvas.paste(resized, (x0, y0))
 
-        # PNG avoids JPEG blocking on flat frame fills (shows up as grain on ink).
         out = self.queue_dir / f"_cups_page_{image_path.stem}.png"
         canvas.save(out, format="PNG", dpi=(dpi, dpi), optimize=True)
         return out
