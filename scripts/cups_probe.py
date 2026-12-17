@@ -85,9 +85,12 @@ def main() -> None:
     dims = pq._parse_page_size_inches(page)
     dim_txt = f"{dims[0]:.2f}x{dims[1]:.2f}in" if dims else "unparsed"
     print("\nQuality/media check (grainy / soft prints usually mean these are wrong):")
-    print(f"  PageSize={page} → {dim_txt}  (want ~4.00x6.00in, NOT 5x7/w360h504)")
-    print(f"  CNQuality={built.get('CNQuality', '(missing)')}  (want 1 for High)")
-    print(f"  MediaType={built.get('MediaType', '(missing)')}  (want glossypaper/otherphoto, NOT plain)")
+    print(f"  PageSize={page} -> {dim_txt}  (want ~4.00x6.00in, NOT 5x7/w360h504)")
+    print(f"  StpQuality={built.get('StpQuality', '(missing)')}  (Gutenprint: want Photo/High)")
+    print(f"  CNQuality={built.get('CNQuality', '(missing)')}  (Canon IJ only; ignore on Gutenprint)")
+    print(f"  StpImageType={built.get('StpImageType', '(missing)')}  (want Photo)")
+    print(f"  StpiShrinkOutput={built.get('StpiShrinkOutput', '(missing)')}  (want Expand)")
+    print(f"  MediaType={built.get('MediaType', '(missing)')}  (want GlossyPaper, NOT Plain)")
     print(f"  Resolution={built.get('Resolution', '(missing)')}")
 
     print(

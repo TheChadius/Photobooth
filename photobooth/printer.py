@@ -43,11 +43,10 @@ class PrintQueue:
         # Exact Windows form name from the Canon driver (see EnumForms)
         self.windows_form_4x6 = str(pcfg.get("windows_form_4x6", '4"x6" 10x15cm'))
         self.windows_form_letter = str(pcfg.get("windows_form_letter", "Letter"))
-        # Fallback uniform margin (letter / unknown). 4x6 uses asymmetric MG5420 margins.
-        self.safe_margin_in = float(pcfg.get("safe_margin_in", 0.25))
+        # Small page inset only — large margins + fit-to-page was shrinking photos twice.
+        self.safe_margin_in = float(pcfg.get("safe_margin_in", 0.06))
         self.print_dpi = int(pcfg.get("print_dpi", 300))
-        # Extra pad beyond PPD HWMargins so fit-to-page clip cannot reach artwork
-        self.margin_pad_in = float(pcfg.get("margin_pad_in", 0.08))
+        self.margin_pad_in = float(pcfg.get("margin_pad_in", 0.0))
 
         queue_dir = pcfg.get("queue_dir", "output/print_queue")
         self.queue_dir = root / queue_dir if not Path(queue_dir).is_absolute() else Path(queue_dir)
@@ -189,13 +188,11 @@ class PrintQueue:
         photo = Image.open(image_path).convert("RGB")
 
         if self.paper_mode == "4x6":
-            # Native Canon/Gutenprint PageSize box (inches)
+            # Native Gutenprint/Canon PageSize box (inches). Tiny inset only —
+            # Gutenprint StpiShrinkOutput=Expand fills the imageable area.
             page_w_in, page_h_in = 4.0, 6.0
-            # HWMargins from MG5400 PPD: left bottom right top (points → inches)
-            ml = 9.64 / 72.0 + pad
-            mb = 14.17 / 72.0 + pad + 0.06  # view-left; was still clipping
-            mr = 9.64 / 72.0 + pad
-            mt = 8.50 / 72.0 + pad
+            edge = max(0.04, self.safe_margin_in) + pad
+            ml = mr = mt = mb = edge
             # Landscape photo → portrait page; CCW puts photo-left on page-bottom
             if photo.width >= photo.height:
                 photo = photo.rotate(90, expand=True)
@@ -399,23 +396,32 @@ class PrintQueue:
         return "4X6"
 
     def _pick_cups_quality(self, choices: list[str], option_name: str) -> str | None:
-        # Canon IJ CNQuality: 1=High … 4=Fast (queue default is often 3)
-        canon_fallback = {"high": "1", "normal": "2", "draft": "4"}[self.quality]
+        """Pick a quality choice that actually exists on the PPD (no fake fallbacks)."""
         if not choices:
-            return canon_fallback if option_name == "CNQuality" else None
+            return None
         lower = {c: c.lower() for c in choices}
 
+        # Canon IJ CNQuality: 1=High … 4=Fast
         if option_name == "CNQuality":
-            want = canon_fallback
+            want = {"high": "1", "normal": "2", "draft": "4"}[self.quality]
             for name in choices:
                 if name == want:
                     return name
             return choices[0] if self.quality == "high" else choices[-1]
 
+        # Gutenprint StpQuality presets (Photo/SuperPhoto beat Standard on glossy)
         prefer = {
-            "draft": ("economy", "draft", "fast", "low", "3", "4"),
-            "normal": ("standard", "normal", "medium", "default", "4", "2"),
-            "high": ("photo", "best", "high", "super", "highest", "5", "6", "1"),
+            "draft": ("economy", "draft", "fast", "low", "average"),
+            "normal": ("standard", "normal", "good", "medium"),
+            "high": (
+                "ultraphoto",
+                "superphoto",
+                "super photo",
+                "photo",
+                "best",
+                "high",
+                "highest",
+            ),
         }[self.quality]
         for token in prefer:
             for name, low in lower.items():
@@ -478,20 +484,19 @@ class PrintQueue:
             options["PageSize"] = page_size
             options["media"] = page_size
 
-            # Quality: Canon ignores IPP print-quality unless CNQuality is set.
-            # Queue default is CNQuality=3; Fast=4 looks like "draft grain."
+            # Quality: ONLY set options the PPD actually exposes.
+            # Pi queue is Gutenprint (w288h432) — fake CNQuality=1 was set and
+            # skipped StpQuality, leaving Standard/grainy photo dither.
             q_set = False
-            for candidate in ("CNQuality", "StpQuality", "Quality"):
+            for candidate in ("StpQuality", "CNQuality", "Quality"):
                 q_choices = self._cups_option_choices(ppd, candidate)
+                if not q_choices:
+                    continue
                 picked_q = self._pick_cups_quality(q_choices, candidate)
                 if picked_q:
                     options[candidate] = picked_q
                     q_set = True
-                    # Prefer Canon IJ knob when present; still set others if found
-                    if candidate == "CNQuality":
-                        break
-            if not q_set:
-                options["CNQuality"] = {"high": "1", "normal": "2", "draft": "4"}[self.quality]
+                    break
             options["print-quality"] = {"draft": "3", "normal": "4", "high": "5"}[self.quality]
             options["cupsPrintQuality"] = {
                 "draft": "Draft",
@@ -499,14 +504,29 @@ class PrintQueue:
                 "high": "High",
             }[self.quality]
 
-            # Resolution — prefer a clean 600dpi (avoid odd 612x600dpi extras when 600 exists)
+            # Gutenprint photo continuous-tone (critical for non-grainy photos)
+            img_choices = self._cups_option_choices(ppd, "StpImageType")
+            if img_choices:
+                for token in ("photo", "continuous", "image"):
+                    hit = next((c for c in img_choices if token in c.lower()), None)
+                    if hit:
+                        options["StpImageType"] = hit
+                        break
+
+            # Fill the printable area instead of shrinking into a postage stamp
+            shrink_choices = self._cups_option_choices(ppd, "StpiShrinkOutput")
+            if shrink_choices:
+                expand = next((c for c in shrink_choices if "expand" in c.lower()), None)
+                if expand:
+                    options["StpiShrinkOutput"] = expand
+
+            # Resolution — prefer a clean 600dpi when present
             res_choices = self._cups_option_choices(ppd, "Resolution")
             if res_choices:
                 def _dpi_score(name: str) -> tuple[int, int]:
                     low = name.lower()
                     nums = [int(x) for x in re.findall(r"\d+", low)]
                     primary = max(nums) if nums else 0
-                    # Prefer simple "600dpi" over "612x600dpi"
                     neat = 1 if re.fullmatch(r"\d+dpi", low) else 0
                     return (primary, neat)
 
@@ -517,8 +537,6 @@ class PrintQueue:
                     options["Resolution"] = ranked[0]
                 else:
                     options["Resolution"] = ranked[len(ranked) // 2]
-            elif self.quality == "high":
-                options["Resolution"] = "600dpi"
 
             # Color
             color_choices = self._cups_option_choices(ppd, "ColorModel")
@@ -528,7 +546,8 @@ class PrintQueue:
                     if not color_choices or cand in color_choices:
                         options["ColorModel"] = cand
                         break
-                options["CNGrayscale"] = "False"
+                if self._cups_option_choices(ppd, "CNGrayscale"):
+                    options["CNGrayscale"] = "False"
             else:
                 options["print-color-mode"] = "monochrome"
                 for cand in ("Gray", "Grayscale", "Black"):
@@ -541,10 +560,8 @@ class PrintQueue:
                         if cand.lower() in ("true", "yes", "on"):
                             options["CNGrayscale"] = cand
                             break
-                else:
-                    options["CNGrayscale"] = "True"
 
-            # Critical: plain-paper dither on glossy 4x6 looks like draft "mountains"
+            # Glossy media (Gutenprint: GlossyPaper; Canon IJ: glossypaper)
             media_type = self._pick_media_type(self._cups_option_choices(ppd, "MediaType"))
             if media_type:
                 options["MediaType"] = media_type
@@ -553,7 +570,7 @@ class PrintQueue:
             else:
                 options["media-type"] = "stationery"
 
-            # Keep bordered: disable Gutenprint borderless if the PPD exposes it
+            # Keep bordered when the option exists
             border_choices = self._cups_option_choices(ppd, "StpBorderless")
             if border_choices:
                 for cand in border_choices:
@@ -561,14 +578,13 @@ class PrintQueue:
                         options["StpBorderless"] = cand
                         break
 
-            # Minimize Canon borderless extension if a .bl size is ever selected
             ext_choices = self._cups_option_choices(ppd, "CNExtension")
             if ext_choices and str(page_size).lower().endswith(".bl"):
                 options["CNExtension"] = sorted(ext_choices, key=lambda c: (len(c), c))[0]
 
-            # Page image already includes safe white margins. Never use fill (crops).
-            options["fit-to-page"] = "true"
-            options["print-scaling"] = "fit"
+            # Exact page raster at ppi — don't fit again (that created the huge border).
+            options.pop("fit-to-page", None)
+            options["print-scaling"] = "none"
             options["ppi"] = str(self.print_dpi)
             if getattr(self, "_cups_page_landscape", self.landscape):
                 options["landscape"] = "true"
