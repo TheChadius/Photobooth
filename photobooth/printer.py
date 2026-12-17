@@ -468,14 +468,22 @@ class PrintQueue:
                     return name
             return choices[0] if self.quality == "high" else choices[-1]
 
-        # Gutenprint StpQuality presets (Photo/SuperPhoto beat Standard on glossy)
+        # Gutenprint: StpQuality=None (Manual) lets Resolution=605 PHOTO HIGH win.
+        # StpQuality=Standard overrides and keeps the grainy look.
+        if option_name == "StpQuality" and self.quality == "high":
+            for exact in ("None", "Manual", "Photo", "SuperPhoto", "UltraPhoto", "Best", "High"):
+                for name, low in lower.items():
+                    if low == exact.lower():
+                        return name
+
         prefer = {
             "draft": ("economy", "draft", "fast", "low", "average"),
             "normal": ("standard", "normal", "good", "medium"),
             "high": (
+                "none",  # Manual — required so PHOTO HIGH resolution applies
+                "manual",
                 "ultraphoto",
                 "superphoto",
-                "super photo",
                 "photo",
                 "best",
                 "high",
@@ -484,7 +492,11 @@ class PrintQueue:
         }[self.quality]
         for token in prefer:
             for name, low in lower.items():
-                if token == low or token in low:
+                if token == low:
+                    return name
+        for token in prefer:
+            for name, low in lower.items():
+                if token in low:
                     return name
         if self.quality == "draft":
             return choices[0]
@@ -493,7 +505,7 @@ class PrintQueue:
         return choices[len(choices) // 2]
 
     def _pick_media_type(self, choices: list[str]) -> str | None:
-        # Queue default is plain — that forces coarse dither even on glossy 4x6.
+        # Queue default is plain — coarse dither on glossy 4x6.
         if self.paper_mode == "letter":
             if not choices:
                 return "plain"
@@ -502,21 +514,25 @@ class PrintQueue:
                     return cand
             return "plain"
 
+        # Match the working lp line: PhotoPlusGloss2 beats generic GlossyPaper
         prefer = (
-            "glossypaper",
+            "PhotoPlusGloss2",
+            "PhotoPlusGLoss2",
+            "PhotopaperPlus",
             "glossygold",
-            "otherphoto",
-            "semigloss",
+            "PhotoProPlat",
             "proplatinum",
-            "luster",
-            "photopaper",
+            "PhotoProSemiGloss",
+            "semigloss",
+            "GlossyPaper",
+            "glossypaper",
+            "PhotopaperOther",
+            "otherphoto",
+            "PhotopaperMatte",
             "matte",
-            "Photo",
-            "Glossy",
-            "Inkjet",
         )
         if not choices:
-            return "glossypaper"
+            return "PhotoPlusGloss2"
         lower_map = {c.lower(): c for c in choices}
         for token in prefer:
             if token.lower() in lower_map:
@@ -525,7 +541,21 @@ class PrintQueue:
             low = cand.lower()
             if "gloss" in low or "photo" in low:
                 return cand
-        return "glossypaper"
+        return "PhotoPlusGloss2"
+
+    def _pick_bool_choice(self, choices: list[str], want_true: bool) -> str | None:
+        if not choices:
+            return None
+        trues = ("true", "yes", "on", "1", "borderless", "fullbleed", "full")
+        falses = ("false", "no", "off", "0", "none")
+        want = trues if want_true else falses
+        for cand in choices:
+            if cand.lower() in want:
+                return cand
+        for cand in choices:
+            if any(t in cand.lower() for t in want):
+                return cand
+        return None
 
     def _build_cups_options(self, conn, printer_name: str) -> dict[str, str]:  # noqa: ANN001
         """
@@ -563,7 +593,9 @@ class PrintQueue:
                 "high": "High",
             }[self.quality]
 
-            # Gutenprint photo continuous-tone (critical for non-grainy photos)
+            # Match the working manual lp line on the Pi:
+            #   MediaType=PhotoPlusGloss2 StpDither=EvenTone StpQuality=None
+            #   Resolution=605x600dpi StpImageType=Photo StpShrinkOutput=Expand
             img_choices = self._cups_option_choices(ppd, "StpImageType")
             if img_choices:
                 for token in ("photo", "continuous", "image"):
@@ -572,8 +604,20 @@ class PrintQueue:
                         options["StpImageType"] = hit
                         break
 
-            # Fill the printable area (Gutenprint names vary: Stpi* vs Stp*)
-            for shrink_key in ("StpiShrinkOutput", "StpShrinkOutput"):
+            dither_choices = self._cups_option_choices(ppd, "StpDither")
+            if dither_choices and self.quality == "high":
+                for token in ("eventone", "even tone", "adaptive", "ordered"):
+                    hit = next((c for c in dither_choices if token in c.lower().replace("_", "")), None)
+                    if hit:
+                        options["StpDither"] = hit
+                        break
+                else:
+                    # Exact EvenTone common on Canon Gutenprint
+                    hit = next((c for c in dither_choices if c.lower() == "eventone"), None)
+                    if hit:
+                        options["StpDither"] = hit
+
+            for shrink_key in ("StpShrinkOutput", "StpiShrinkOutput"):
                 shrink_choices = self._cups_option_choices(ppd, shrink_key)
                 if not shrink_choices:
                     continue
@@ -582,14 +626,11 @@ class PrintQueue:
                     options[shrink_key] = expand
                     break
 
-            # Resolution: on Canon+Gutenprint the first number is a MODE id, not DPI.
-            # 605x600dpi = PHOTO HIGH, 612x600dpi = T-SHIRT. Never pick by max(int).
             res_choices = self._cups_option_choices(ppd, "Resolution")
             picked_res = self._pick_cups_resolution(res_choices)
             if picked_res:
                 options["Resolution"] = picked_res
 
-            # Color
             color_choices = self._cups_option_choices(ppd, "ColorModel")
             if self.color:
                 options["print-color-mode"] = "color"
@@ -612,7 +653,6 @@ class PrintQueue:
                             options["CNGrayscale"] = cand
                             break
 
-            # Glossy media (Gutenprint: GlossyPaper; Canon IJ: glossypaper)
             media_type = self._pick_media_type(self._cups_option_choices(ppd, "MediaType"))
             if media_type:
                 options["MediaType"] = media_type
@@ -621,32 +661,30 @@ class PrintQueue:
             else:
                 options["media-type"] = "stationery"
 
-            # Borderless 4x6 (matches Windows full-bleed look)
-            border_choices = self._cups_option_choices(ppd, "StpBorderless")
-            if border_choices and self.paper_mode == "4x6":
-                for cand in border_choices:
-                    if cand.lower() in ("true", "yes", "on", "borderless"):
-                        options["StpBorderless"] = cand
+            # Borderless: PIXMA/Gutenprint uses StpFullBleed (StpBorderless is often absent)
+            if self.paper_mode == "4x6":
+                for key in ("StpFullBleed", "StpBorderless"):
+                    choices = self._cups_option_choices(ppd, key)
+                    picked = self._pick_bool_choice(choices, True)
+                    if picked:
+                        options[key] = picked
                         break
-            elif border_choices:
-                for cand in border_choices:
-                    if cand.lower() in ("false", "no", "off", "none"):
-                        options["StpBorderless"] = cand
-                        break
-
-            ext_choices = self._cups_option_choices(ppd, "CNExtension")
-            if ext_choices and self.paper_mode == "4x6":
-                # Amount of borderless extension — prefer mid/high if present
-                preferred = None
-                for token in ("3", "2", "1", "full", "max"):
-                    preferred = next(
-                        (c for c in ext_choices if token == c.lower() or token in c.lower()),
-                        None,
-                    )
+                ext_choices = self._cups_option_choices(ppd, "CNExtension")
+                if ext_choices:
+                    preferred = None
+                    for token in ("3", "2", "1", "full", "max"):
+                        preferred = next(
+                            (
+                                c
+                                for c in ext_choices
+                                if token == c.lower() or token in c.lower()
+                            ),
+                            None,
+                        )
+                        if preferred:
+                            break
                     if preferred:
-                        break
-                if preferred:
-                    options["CNExtension"] = preferred
+                        options["CNExtension"] = preferred
 
             # Exact page raster at ppi — don't fit again (that created the huge border).
             options.pop("fit-to-page", None)

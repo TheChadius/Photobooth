@@ -86,12 +86,14 @@ def main() -> None:
     dim_txt = f"{dims[0]:.2f}x{dims[1]:.2f}in" if dims else "unparsed"
     print("\nQuality/media check (grainy / soft prints usually mean these are wrong):")
     print(f"  PageSize={page} -> {dim_txt}  (want ~4.00x6.00in, NOT 5x7/w360h504)")
-    print(f"  StpQuality={built.get('StpQuality', '(missing)')}  (often only Standard on this PPD)")
+    print(f"  StpQuality={built.get('StpQuality', '(missing)')}  (want None/Manual so PHOTO HIGH applies)")
     print(f"  StpImageType={built.get('StpImageType', '(missing)')}  (want Photo)")
-    shrink = built.get("StpiShrinkOutput") or built.get("StpShrinkOutput") or "(missing)"
-    print(f"  Stp(i)ShrinkOutput={shrink}  (want Expand)")
-    print(f"  StpBorderless={built.get('StpBorderless', '(missing)')}")
-    print(f"  MediaType={built.get('MediaType', '(missing)')}  (want GlossyPaper, NOT Plain)")
+    print(f"  StpDither={built.get('StpDither', '(missing)')}  (want EvenTone)")
+    shrink = built.get("StpShrinkOutput") or built.get("StpiShrinkOutput") or "(missing)"
+    print(f"  StpShrinkOutput={shrink}  (want Expand)")
+    bleed = built.get("StpFullBleed") or built.get("StpBorderless") or "(missing)"
+    print(f"  StpFullBleed/Borderless={bleed}  (want True for edge-to-edge)")
+    print(f"  MediaType={built.get('MediaType', '(missing)')}  (want PhotoPlusGloss2)")
     print(
         f"  Resolution={built.get('Resolution', '(missing)')}  "
         "(want 605x600dpi PHOTO HIGH; 612x600dpi is T-SHIRT)"
