@@ -191,7 +191,8 @@ class PrintQueue:
             # Native Gutenprint/Canon PageSize box (inches). Tiny inset only —
             # Gutenprint StpiShrinkOutput=Expand fills the imageable area.
             page_w_in, page_h_in = 4.0, 6.0
-            edge = max(0.04, self.safe_margin_in) + pad
+            # Near full-bleed; StpBorderless + Expand handle edge overspray
+            edge = max(0.0, self.safe_margin_in) + pad
             ml = mr = mt = mb = edge
             # Landscape photo → portrait page; CCW puts photo-left on page-bottom
             if photo.width >= photo.height:
@@ -395,6 +396,64 @@ class PrintQueue:
                 return by_lower[key]
         return "4X6"
 
+    def _pick_cups_resolution(self, choices: list[str]) -> str | None:
+        """
+        Pick a Gutenprint/Canon Resolution keyword.
+
+        These names look like DPI but the leading number is often a print MODE:
+          605x600dpi = PHOTO HIGH   (what we want for party prints)
+          600dpi     = HIGH
+          601x600dpi = Automatic
+          612x600dpi = T-SHIRT      (looks like draft garbage — never for photos)
+        """
+        if not choices:
+            return None
+        by_lower = {c.lower(): c for c in choices}
+
+        if self.quality == "high":
+            prefer = (
+                "605x600dpi",  # PHOTO HIGH on MG5420 Gutenprint
+                "604x600dpi",
+                "603x600dpi",
+                "602x600dpi",
+                "600dpi",  # HIGH
+                "601x600dpi",  # Automatic
+            )
+            for key in prefer:
+                if key in by_lower:
+                    return by_lower[key]
+            # Any *05x600 / photo-ish token, but never T-shirt band (610–619)
+            scored: list[tuple[int, str]] = []
+            for name in choices:
+                low = name.lower()
+                if "612" in low or "tshirt" in low or "t-shirt" in low:
+                    continue
+                score = 0
+                if "605" in low:
+                    score += 100
+                if re.fullmatch(r"600dpi", low):
+                    score += 80
+                if "600" in low and "612" not in low:
+                    score += 20
+                if score:
+                    scored.append((score, name))
+            if scored:
+                scored.sort(key=lambda t: (-t[0], t[1]))
+                return scored[0][1]
+            return choices[0]
+
+        if self.quality == "draft":
+            for key in ("300dpi", "360dpi", "612x600dpi", "601x600dpi"):
+                if key in by_lower:
+                    return by_lower[key]
+            return choices[0]
+
+        # normal
+        for key in ("600dpi", "601x600dpi", "605x600dpi"):
+            if key in by_lower:
+                return by_lower[key]
+        return choices[len(choices) // 2]
+
     def _pick_cups_quality(self, choices: list[str], option_name: str) -> str | None:
         """Pick a quality choice that actually exists on the PPD (no fake fallbacks)."""
         if not choices:
@@ -513,30 +572,22 @@ class PrintQueue:
                         options["StpImageType"] = hit
                         break
 
-            # Fill the printable area instead of shrinking into a postage stamp
-            shrink_choices = self._cups_option_choices(ppd, "StpiShrinkOutput")
-            if shrink_choices:
+            # Fill the printable area (Gutenprint names vary: Stpi* vs Stp*)
+            for shrink_key in ("StpiShrinkOutput", "StpShrinkOutput"):
+                shrink_choices = self._cups_option_choices(ppd, shrink_key)
+                if not shrink_choices:
+                    continue
                 expand = next((c for c in shrink_choices if "expand" in c.lower()), None)
                 if expand:
-                    options["StpiShrinkOutput"] = expand
+                    options[shrink_key] = expand
+                    break
 
-            # Resolution — prefer a clean 600dpi when present
+            # Resolution: on Canon+Gutenprint the first number is a MODE id, not DPI.
+            # 605x600dpi = PHOTO HIGH, 612x600dpi = T-SHIRT. Never pick by max(int).
             res_choices = self._cups_option_choices(ppd, "Resolution")
-            if res_choices:
-                def _dpi_score(name: str) -> tuple[int, int]:
-                    low = name.lower()
-                    nums = [int(x) for x in re.findall(r"\d+", low)]
-                    primary = max(nums) if nums else 0
-                    neat = 1 if re.fullmatch(r"\d+dpi", low) else 0
-                    return (primary, neat)
-
-                ranked = sorted(res_choices, key=_dpi_score)
-                if self.quality == "high":
-                    options["Resolution"] = ranked[-1]
-                elif self.quality == "draft":
-                    options["Resolution"] = ranked[0]
-                else:
-                    options["Resolution"] = ranked[len(ranked) // 2]
+            picked_res = self._pick_cups_resolution(res_choices)
+            if picked_res:
+                options["Resolution"] = picked_res
 
             # Color
             color_choices = self._cups_option_choices(ppd, "ColorModel")
@@ -570,17 +621,32 @@ class PrintQueue:
             else:
                 options["media-type"] = "stationery"
 
-            # Keep bordered when the option exists
+            # Borderless 4x6 (matches Windows full-bleed look)
             border_choices = self._cups_option_choices(ppd, "StpBorderless")
-            if border_choices:
+            if border_choices and self.paper_mode == "4x6":
+                for cand in border_choices:
+                    if cand.lower() in ("true", "yes", "on", "borderless"):
+                        options["StpBorderless"] = cand
+                        break
+            elif border_choices:
                 for cand in border_choices:
                     if cand.lower() in ("false", "no", "off", "none"):
                         options["StpBorderless"] = cand
                         break
 
             ext_choices = self._cups_option_choices(ppd, "CNExtension")
-            if ext_choices and str(page_size).lower().endswith(".bl"):
-                options["CNExtension"] = sorted(ext_choices, key=lambda c: (len(c), c))[0]
+            if ext_choices and self.paper_mode == "4x6":
+                # Amount of borderless extension — prefer mid/high if present
+                preferred = None
+                for token in ("3", "2", "1", "full", "max"):
+                    preferred = next(
+                        (c for c in ext_choices if token == c.lower() or token in c.lower()),
+                        None,
+                    )
+                    if preferred:
+                        break
+                if preferred:
+                    options["CNExtension"] = preferred
 
             # Exact page raster at ppi — don't fit again (that created the huge border).
             options.pop("fit-to-page", None)

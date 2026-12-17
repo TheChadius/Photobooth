@@ -57,8 +57,8 @@ printer:
   # Exact Windows form names from the Canon driver (EnumForms)
   windows_form_4x6: '4"x6" 10x15cm'
   windows_form_letter: Letter
-  # Tiny page inset (inches). Large margins + fit-to-page made prints postage-stamp sized.
-  safe_margin_in: 0.06
+  # Near full-bleed inset (inches). Borderless is enabled in the CUPS options.
+  safe_margin_in: 0.0
   margin_pad_in: 0.0
   print_dpi: 300
   # Extra CUPS/IPP options merged into each job (Pi).
